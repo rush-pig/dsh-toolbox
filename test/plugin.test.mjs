@@ -1,0 +1,394 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { apply } from '../src/plugin.js'
+import { getAgentRoots } from '../src/runtime.js'
+
+const tool = (name, description = `${name} tool`) => ({ name, description, parameters: { type: 'object', properties: {} } })
+
+// 假宿主：记录 effect disposer、on 监听、systemPrompt 段；全局注册（registered）与每个 Agent
+// 自己层（layers）分开。控制工具只能注册到 Agent 自己的层（agent.ctx.tools.register）；
+// 全局 toolsService.register 一旦被调用就让测试失败。根 include 按 Agent 返回合并视图。
+function createWorld({ tools = [], logger } = {}) {
+  const registered = [...tools]
+  const layers = new WeakMap()
+  const registerCalls = []
+  let globalRegisterCalls = 0
+  const sections = []
+  const listeners = new Map()
+  const effects = []
+  const warnings = []
+  const states = new WeakMap()
+  const setRootCalls = []
+  const routes = []
+  const agents = []
+  const layerOf = (agent) => layers.get(agent) ?? []
+  const allFor = (agent) => [...registered, ...layerOf(agent)]
+  const sourceFor = (agent) => ({ get: (name) => allFor(agent).find((t) => t.name === name), getAll: () => allFor(agent) })
+  const agentsService = { get: (id) => agents.find((a) => a.id === id), list: () => [...agents] }
+  const systemPrompt = {
+    section(definition) {
+      sections.push(definition)
+      return () => { const i = sections.indexOf(definition); if (i !== -1) sections.splice(i, 1) }
+    },
+    getSectionOrder(name) {
+      if (name !== 'MCP_SERVERS') throw new Error(`unexpected section name: ${name}`)
+      return 3100
+    },
+  }
+  const toolsService = {
+    register(t) { globalRegisterCalls += 1; throw new Error(`unexpected global tool registration: ${t.name}`) },
+    getAll: (agent) => { const s = agent ? states.get(agent) : undefined; return s?.root ? s.root.getAll(agent) : (agent ? allFor(agent) : [...registered]) },
+    async execute() { throw new Error('not used in plugin tests') },
+  }
+  const webServer = {
+    register(route) {
+      routes.push(route)
+      return () => {
+        const index = routes.indexOf(route)
+        if (index !== -1) routes.splice(index, 1)
+      }
+    },
+  }
+  const services = { tools: toolsService, systemPrompt, agents: agentsService, webServer }
+  const ctx = {
+    get: (name) => services[name],
+    tools: toolsService, systemPrompt, agents: agentsService,
+    logger: logger ?? { warn: (line) => warnings.push(line) },
+    inject(_names, run) { return run() },
+    effect(fn, label) {
+      const result = fn()
+      const entry = { label, dispose: typeof result === 'function' ? result : () => {} }
+      effects.push(entry)
+      return entry.dispose
+    },
+    on(event, handler) {
+      const set = listeners.get(event) ?? new Set()
+      listeners.set(event, set)
+      set.add(handler)
+      return () => set.delete(handler)
+    },
+  }
+  function addAgent(id, { current, header, options } = {}) {
+    const agent = { id, options: options ?? { provider: 'p', model: 'm' }, model: { current: () => current }, session: { id, requestHeader: () => header }, ctx: {}, rootDisposeCalls: 0 }
+    layers.set(agent, [])
+    agent.ctx.tools = {
+      setRoot(root) {
+        setRootCalls.push({ agent, root })
+        const s = states.get(agent) ?? {}
+        if (s.root) throw new Error('Only one root tool registry may be installed in each scope')
+        states.set(agent, s)
+        s.root = root
+        const remove = root.include(sourceFor(agent))
+        return () => { agent.rootDisposeCalls += 1; if (s.root !== root) return; s.root = undefined; remove() }
+      },
+      register(t) {
+        const layer = layers.get(agent)
+        if (layer.some((x) => x.name === t.name)) throw new Error(`tool "${t.name}" is already registered in this scope`)
+        layer.push(t)
+        registerCalls.push({ agent, tool: t })
+        return () => { const i = layer.indexOf(t); if (i !== -1) layer.splice(i, 1) }
+      },
+      getAll: (scope) => { const s = states.get(agent); return s?.root ? s.root.getAll(scope ?? agent) : allFor(agent) },
+      get: (name, scope) => { const s = states.get(agent); return s?.root ? s.root.get(name, scope ?? agent) : sourceFor(agent).get(name) },
+    }
+    agents.push(agent)
+    return agent
+  }
+  return {
+    ctx, registered, registerCalls, sections, listeners, effects, warnings, setRootCalls, routes, agents, states, addAgent, services,
+    get globalRegisterCalls() { return globalRegisterCalls },
+    layerNames(agent) { return layerOf(agent).map((t) => t.name) },
+    emit(event, ...args) { for (const handler of [...(listeners.get(event) ?? [])]) handler(...args) },
+    unload() { for (const entry of [...effects].reverse()) entry.dispose(); effects.length = 0 },
+    visible(agent) { return agent.ctx.tools.getAll(agent).map((t) => t.name) },
+  }
+}
+
+test('disabled config or empty rules registers only the panel API and the disable listeners, and wraps nothing', () => {
+  for (const config of [{ enabled: false, rules: [{ match: 'docker_*' }] }, { enabled: true, rules: [] }, { enabled: true }]) {
+    const w = createWorld({ tools: [tool('docker_ps')] })
+    w.addAgent('a1')
+    apply(w.ctx, config)
+    assert.equal(w.registered.length, 1)
+    assert.equal(w.sections.length, 0)
+    // The disable-by-preset half is independent of the stow `enabled`/`rules`:
+    // since disableEnabled defaults to true it registers its listeners here.
+    assert.deepEqual([...w.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
+    assert.equal(w.effects.length, 5) // panel API route + 3 disable listeners + disable unload effect
+    assert.equal(w.routes.length, 1)
+    assert.equal(w.routes[0].kind, 'prefix')
+    assert.equal(w.routes[0].path, '/toolbox-api')
+    assert.equal(w.routes[0].auth, 'required')
+    assert.equal(typeof w.routes[0].handler, 'function')
+    assert.equal(w.setRootCalls.length, 0)
+    assert.equal(w.registerCalls.length, 0)
+    w.unload()
+    assert.equal(w.routes.length, 0) // unloading disposes the route
+    for (const set of w.listeners.values()) assert.equal(set.size, 0)
+    assert.equal(w.effects.length, 0)
+  }
+})
+
+test('registers one prompt section and two listeners, and wraps existing agents with per-agent control tools', () => {
+  const w = createWorld({ tools: [tool('docker_ps'), tool('docker_run'), tool('read_file')] })
+  const existing = w.addAgent('existing')
+  apply(w.ctx, { enabled: true, mode: 'proxy', rules: [{ match: 'docker_*' }] })
+  assert.deepEqual(w.registered.map((t) => t.name), ['docker_ps', 'docker_run', 'read_file']) // 控制工具从未全局注册
+  assert.equal(w.globalRegisterCalls, 0)
+  assert.equal(w.sections.length, 1)
+  assert.equal(w.sections[0].name, 'toolbox:catalog')
+  assert.equal(w.sections[0].order, 3100)
+  assert.equal(w.sections[0].interpolate, false)
+  assert.equal(typeof w.sections[0].text, 'function')
+  // 2 stow listeners + 3 from the disable-by-preset half (agent/created, agent/disposed, tools/change)
+  assert.deepEqual([...w.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
+  assert.equal(w.effects.length, 9) // route + 4 disable effects + section + 2 stow listeners + release
+  assert.equal(w.routes.length, 1)
+  assert.equal(w.routes[0].path, '/toolbox-api')
+  assert.equal(w.setRootCalls.length, 1)
+  assert.equal(w.setRootCalls[0].agent, existing)
+  // 控制工具只注册到已包裹 Agent 自己的 tools 层
+  assert.deepEqual(w.layerNames(existing).sort(), ['toolbox_call', 'toolbox_open'])
+  assert.deepEqual(w.registerCalls.map((c) => `${c.agent.id}:${c.tool.name}`), ['existing:toolbox_open', 'existing:toolbox_call'])
+  assert.deepEqual(w.visible(existing).sort(), ['read_file', 'toolbox_call', 'toolbox_open'])
+  const text = w.sections[0].text({ scope: existing })
+  assert.match(text, /docker_ps/)
+  assert.match(text, /docker_run/)
+  assert.doesNotMatch(text, /read_file/)
+  for (const registeredTool of w.registerCalls.map((c) => c.tool)) {
+    assert.equal(registeredTool.host, 'independent')
+    assert.equal('timeoutMs' in registeredTool, false)
+    assert.equal('isConcurrencySafe' in registeredTool, false)
+  }
+  // 已包裹的 Agent 再次收到 created 不会二次 setRoot 或重复注册控制工具
+  w.emit('agent/created', { agent: existing })
+  assert.equal(w.setRootCalls.length, 1)
+  assert.equal(w.registerCalls.length, 2)
+})
+
+test('section order falls back to 3100 when getSectionOrder throws or is unavailable', () => {
+  let w = createWorld({ tools: [tool('docker_ps')] })
+  w.ctx.systemPrompt.getSectionOrder = () => { throw new Error('order boom') }
+  apply(w.ctx, { rules: [{ match: 'docker_*' }] })
+  assert.equal(w.sections[0].order, 3100)
+  assert.match(w.warnings.at(-1), /order boom/)
+  w = createWorld({ tools: [tool('docker_ps')] })
+  w.ctx.systemPrompt.getSectionOrder = undefined
+  apply(w.ctx, { rules: [{ match: 'docker_*' }] })
+  assert.equal(w.sections[0].order, 3100)
+})
+
+test('agent/created wraps new agents and listener failures never reach the host', () => {
+  const w = createWorld({ tools: [tool('docker_ps'), tool('read_file')] })
+  apply(w.ctx, { rules: [{ match: 'docker_*' }] })
+  const fresh = w.addAgent('fresh')
+  assert.doesNotThrow(() => w.emit('agent/created', { agent: fresh }))
+  assert.equal(w.setRootCalls.length, 1)
+  assert.deepEqual(w.layerNames(fresh).sort(), ['toolbox_call', 'toolbox_open'])
+  assert.deepEqual(w.visible(fresh).sort(), ['read_file', 'toolbox_call', 'toolbox_open'])
+  const before = w.warnings.length
+  const hostile = { get agent() { throw new Error('agent getter boom') } }
+  assert.doesNotThrow(() => w.emit('agent/created', hostile))
+  assert.equal(w.warnings.length, before + 2) // both agent/created listeners contain their failure
+  for (const line of w.warnings.slice(before)) {
+    assert.match(line, /^toolbox: .*agent\/created/)
+    assert.match(line, /agent getter boom/)
+  }
+  // setRoot 抛错：agent 不被包裹、不注册控制工具，事件也不抛
+  const bad = w.addAgent('bad')
+  bad.ctx.tools.setRoot = () => { throw new Error('setRoot boom') }
+  assert.doesNotThrow(() => w.emit('agent/created', { agent: bad }))
+  assert.equal(w.states.get(bad)?.root, undefined)
+  assert.equal(w.registerCalls.filter((c) => c.agent === bad).length, 0)
+  assert.ok(!w.visible(bad).includes('toolbox_open'))
+  assert.match(w.warnings.at(-1), /setRoot boom/)
+})
+
+test('agent/disposed removes the controller and store entry, releases control tools, but never disposes the root', () => {
+  const store = getAgentRoots()
+  const w = createWorld({ tools: [tool('docker_ps'), tool('docker_run'), tool('read_file')] })
+  const a = w.addAgent('a')
+  apply(w.ctx, { rules: [{ match: 'docker_*' }] })
+  const record = store.get(a)
+  assert.ok(record && record.root)
+  assert.ok(!w.visible(a).includes('docker_ps'))
+  assert.doesNotThrow(() => w.emit('agent/disposed', { agent: a }))
+  assert.equal(a.rootDisposeCalls, 0)
+  assert.equal(store.get(a), undefined) // Agent 销毁才删除 store 项
+  assert.equal(record.owner, null)
+  assert.equal(record.bypass, true)
+  assert.equal(record.controlDisposers.length, 0)
+  assert.deepEqual(w.layerNames(a), [])
+  assert.equal(w.states.get(a).root !== undefined, true) // 根仍被宿主选中，只是透传
+  assert.deepEqual(w.visible(a).sort(), ['docker_ps', 'docker_run', 'read_file']) // 控制工具已释放
+  assert.doesNotThrow(() => w.emit('agent/disposed', { agent: a }))
+  assert.doesNotThrow(() => w.emit('agent/disposed', null))
+  // 清理一个 Agent 不影响其他 Agent 的控制器
+  const b = w.addAgent('b')
+  w.emit('agent/created', { agent: b })
+  assert.ok(!w.visible(b).includes('docker_ps'))
+  assert.ok(!w.visible(b).includes('docker_run'))
+  assert.deepEqual(w.layerNames(b).sort(), ['toolbox_call', 'toolbox_open'])
+})
+
+test('unload releases listeners/section and per-agent control tools; the kept root passes through; re-apply reuses it', () => {
+  const store = getAgentRoots()
+  const w = createWorld({ tools: [tool('docker_ps'), tool('docker_run'), tool('read_file')] })
+  const a = w.addAgent('a')
+  apply(w.ctx, { mode: 'proxy', rules: [{ match: 'docker_*' }] })
+  const record = store.get(a)
+  assert.ok(record && record.root)
+  const root = record.root
+  assert.ok(!w.visible(a).includes('docker_ps'))
+  assert.deepEqual(w.layerNames(a).sort(), ['toolbox_call', 'toolbox_open'])
+  assert.equal(w.setRootCalls.filter((c) => c.agent === a).length, 1)
+  w.unload()
+  assert.equal(w.routes.length, 0)
+  assert.equal(w.registered.length, 3) // 控制工具从未全局注册，宿主工具仍在
+  assert.equal(w.globalRegisterCalls, 0)
+  assert.equal(w.sections.length, 0)
+  for (const set of w.listeners.values()) assert.equal(set.size, 0)
+  assert.equal(record.owner, null)
+  assert.equal(record.bypass, true)
+  assert.equal(store.get(a), record) // 卸载保留 store 项与根
+  assert.equal(a.rootDisposeCalls, 0)
+  assert.equal(record.controlDisposers.length, 0)
+  assert.deepEqual(w.layerNames(a), []) // 控制工具 disposer 已被调用
+  assert.deepEqual(w.visible(a).sort(), ['docker_ps', 'docker_run', 'read_file']) // 根透传全部宿主工具
+  // Unload 后监听已移除：新 Agent 不会被包裹
+  const b = w.addAgent('b')
+  w.emit('agent/created', { agent: b })
+  assert.equal(w.states.get(b), undefined)
+  // 重新 apply：a 复用同一根、不二次 setRoot，控制工具重新注册，重新隐藏
+  apply(w.ctx, { mode: 'proxy', rules: [{ match: 'docker_*' }] })
+  assert.equal(w.routes.length, 1) // 重新 apply 重新注册面板路由
+  assert.equal(w.setRootCalls.filter((c) => c.agent === a).length, 1)
+  assert.equal(store.get(a), record)
+  assert.equal(record.root, root)
+  assert.equal(record.owner !== null, true)
+  assert.equal(record.bypass, false)
+  assert.ok(!w.visible(a).includes('docker_ps'))
+  assert.ok(w.visible(a).includes('read_file'))
+  assert.ok(w.visible(a).includes('toolbox_open'))
+  assert.deepEqual(w.layerNames(a).sort(), ['toolbox_call', 'toolbox_open'])
+  // 卸载期间漏掉的新 Agent 由 apply 的预热补装，同样得到自己的控制工具
+  assert.equal(w.setRootCalls.filter((c) => c.agent === b).length, 1)
+  assert.deepEqual(w.layerNames(b).sort(), ['toolbox_call', 'toolbox_open'])
+})
+
+test('a legacy header without both control tools hides tools instead of activating them; reload keeps active', () => {
+  const store = getAgentRoots()
+  const w = createWorld({ tools: [tool('docker_info'), tool('docker_containers'), tool('read_file')] })
+  const rawTools = [{ name: 'docker_info' }, { name: 'docker_containers' }, { name: 'read_file' }]
+  const legacy = w.addAgent('legacy', { header: { config: { provider: 'p', model: 'm' }, tools: rawTools } })
+  apply(w.ctx, { mode: 'lazy', rules: [{ match: 'docker_*' }] })
+  const legacyRecord = store.get(legacy)
+  assert.ok(legacyRecord)
+  assert.equal(legacyRecord.active.size, 0)
+  // 实机回归：已有会话的旧 header 含 docker_* 全部工具，但安装后它们必须被收起，而不是被标成已激活
+  assert.deepEqual(w.visible(legacy).sort(), ['read_file', 'toolbox_call', 'toolbox_open'])
+  // 工具箱生效后写的 header（同时含两个控制工具）才恢复隐藏工具 active
+  const a = w.addAgent('after-toolbox', { header: { config: { provider: 'p', model: 'm' }, tools: [...rawTools, { name: 'toolbox_open' }, { name: 'toolbox_call' }] } })
+  w.emit('agent/created', { agent: a })
+  const record = store.get(a)
+  assert.notEqual(record, legacyRecord)
+  assert.deepEqual([...record.active].sort(), ['docker_containers', 'docker_info'])
+  assert.ok(w.visible(a).includes('docker_info'))
+  assert.ok(w.visible(a).includes('docker_containers'))
+  assert.ok(w.visible(a).includes('read_file'))
+  // 卸载不清 active；重载（预热现有 agents）复用同一 record/根并保留 active，不二次 setRoot
+  w.unload()
+  assert.deepEqual([...record.active].sort(), ['docker_containers', 'docker_info'])
+  assert.equal(w.setRootCalls.filter((c) => c.agent === a).length, 1)
+  apply(w.ctx, { mode: 'lazy', rules: [{ match: 'docker_*' }] })
+  assert.equal(store.get(a), record)
+  assert.deepEqual([...record.active].sort(), ['docker_containers', 'docker_info'])
+  assert.ok(w.visible(a).includes('docker_info'))
+  assert.equal(w.setRootCalls.filter((c) => c.agent === a).length, 1)
+  assert.equal(legacyRecord.active.size, 0)
+})
+
+test('PTC agents get no control tools and keep their original tools', () => {
+  const w = createWorld({ tools: [tool('docker_ps'), tool('read_file')] })
+  const a = w.addAgent('a')
+  apply(w.ctx, { rules: [{ match: 'docker_*' }] })
+  assert.equal(w.registerCalls.filter((c) => c.agent === a).length, 2)
+  // 让后续新 Agent 的探测看到 run_code（模拟 PTC 根）
+  w.registered.push(tool('run_code'))
+  const ptc = w.addAgent('ptc')
+  const before = w.visible(ptc).sort()
+  assert.deepEqual(before, ['docker_ps', 'read_file', 'run_code'])
+  assert.doesNotThrow(() => w.emit('agent/created', { agent: ptc }))
+  assert.equal(w.states.get(ptc), undefined)
+  assert.equal(w.registerCalls.filter((c) => c.agent === ptc).length, 0)
+  assert.deepEqual(w.visible(ptc).sort(), before) // 无 toolbox_open/call，原有工具原样
+  assert.ok(!w.visible(ptc).includes('toolbox_open'))
+  assert.match(w.warnings.at(-1), /^toolbox: .*uses the PTC root; the toolbox only supports native mode and was skipped/)
+})
+
+test('zero-match rules warn once per agent; matching rules do not emit that warning', () => {
+  const w = createWorld({ tools: [tool('docker_ps'), tool('read_file')] })
+  const existing = w.addAgent('existing')
+  apply(w.ctx, { rules: [{ match: 'nothing_*' }] })
+  const zeroWarnings = () => w.warnings.filter((line) => /do not match any currently registered tool for agent/.test(line))
+  assert.equal(zeroWarnings().length, 1)
+  assert.match(zeroWarnings()[0], /^toolbox: .*agent "existing"; check rule match patterns/)
+  w.emit('agent/created', { agent: existing })
+  assert.equal(zeroWarnings().length, 1) // 同一 Agent 不重复告警
+  const fresh = w.addAgent('fresh')
+  w.emit('agent/created', { agent: fresh })
+  w.emit('agent/created', { agent: fresh })
+  assert.equal(zeroWarnings().length, 2) // 新 Agent 各自告警一次
+  assert.match(zeroWarnings()[1], /agent "fresh"; check rule match patterns/)
+  const good = createWorld({ tools: [tool('docker_ps')] })
+  good.addAgent('g')
+  apply(good.ctx, { rules: [{ match: 'docker_*' }] })
+  assert.equal(good.warnings.length, 0)
+})
+
+test('a per-agent control-tool conflict is reported (apply does not throw) and leaves no half-bound agent', () => {
+  const store = getAgentRoots()
+  const w = createWorld({ tools: [tool('docker_ps'), tool('read_file')] })
+  const a = w.addAgent('a')
+  const removeConflict = a.ctx.tools.register(tool('toolbox_open')) // 预占 Agent 自己层的名字
+  assert.doesNotThrow(() => apply(w.ctx, { rules: [{ match: 'docker_*' }] }))
+  const record = store.get(a)
+  assert.ok(record)
+  assert.equal(w.setRootCalls.length, 1)
+  assert.equal(record.owner, null)
+  assert.equal(record.bypass, true)
+  assert.equal(record.controlDisposers.length, 0)
+  assert.ok(w.warnings.some((line) => /^toolbox: .*cannot register the toolbox control tools.*already registered/.test(line)))
+  assert.ok(w.visible(a).includes('docker_ps')) // owner=null → 根透传
+  assert.ok(w.visible(a).includes('toolbox_open'))
+  assert.ok(!w.visible(a).includes('toolbox_call')) // 冲突项未注册（toolbox_open 是预置的）
+  assert.equal(w.states.get(a).root !== undefined, true) // 新根仍被宿主选中并已存入 store
+  // 冲突解除后，同一 Agent 再次 created：复用已存入的新根，不二次 setRoot，控制工具注册成功
+  removeConflict()
+  w.emit('agent/created', { agent: a })
+  assert.equal(w.setRootCalls.length, 1)
+  assert.equal(store.get(a), record)
+  assert.equal(record.owner !== null, true)
+  assert.equal(record.bypass, false)
+  assert.deepEqual(w.layerNames(a).sort(), ['toolbox_call', 'toolbox_open'])
+  assert.ok(!w.visible(a).includes('docker_ps'))
+})
+
+test('a failing existing-agent listing or throwing logger never escapes apply or events', () => {
+  const w = createWorld({ tools: [tool('docker_ps')] })
+  w.ctx.agents.list = () => { throw new Error('list boom') }
+  assert.doesNotThrow(() => apply(w.ctx, { rules: [{ match: 'docker_*' }] }))
+  assert.equal(w.registered.length, 1) // 控制工具没有全局注册
+  assert.match(w.warnings.at(-1), /list boom/)
+
+  const quiet = createWorld({ tools: [tool('docker_ps')], logger: { warn() { throw new Error('logger boom') } } })
+  apply(quiet.ctx, { rules: [{ match: 'docker_*' }] })
+  const original = console.warn
+  const lines = []
+  console.warn = (line) => { lines.push(line) }
+  try {
+    assert.doesNotThrow(() => quiet.emit('agent/created', { get agent() { throw new Error('getter boom') } }))
+  } finally { console.warn = original }
+  assert.equal(lines.length, 2) // the disable listener and the stow listener both fall back to console.warn
+  for (const line of lines) assert.match(line, /^toolbox: .*getter boom/)
+})

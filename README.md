@@ -1,0 +1,105 @@
+# dsh-toolbox
+
+一个插件管理模型可见的工具，每个工具有三态：
+
+- **可见**：正常提供给模型。
+- **收起**：收进工具箱省上下文。模型在 Stowed tools 目录里只看到名字和摘要，需要时先用 `toolbox_open` 取完整用法，再按模式调用原工具。
+- **禁用**：按 Agent 预设彻底隐藏。宿主的 `tools.restrict({ deny })` 让它从模型工具列表消失，不出现在工具箱目录里，也不能通过 `toolbox_open` / `toolbox_call` 取回。
+
+原来的 `dsh-tool-disable` 已并入本插件。
+
+## 安装与迁移
+
+本包是 Host + Client 的 DSH bundle。安装后只需启用 `toolbox` 一行；不要同时启用旧的 `dsh-tool-disable`。
+
+从旧插件迁移：
+
+1. 在工具箱面板里按原来每个预设的禁用名单设置好「禁用」并保存；
+2. 停用 `dsh-tool-disable`；
+3. 确认 profile 中 `toolbox.config.disabled` 与旧 `tool-disable.config.disabled` 一致。
+
+旧插件的 `enabled` 对应本插件的 `disableEnabled`，不要混用；本插件顶层的 `enabled` 仍是「收起工具」的总开关。旧插件目录与配置可以保留作回滚。
+
+## 面板
+
+打开 **设置 → 工具箱** 或插件详情页。页面只有「基本设置」和「可用工具」：
+
+- 工具行左侧显示工具名、紧挨名称的字符数（如 `1,164 字符`）和 Host 根据**工具原始描述**自动生成的一句话摘要，右侧是三段式选择：**可见 / 收起 / 禁用**。字符数是模型可见定义（名称 + 描述 + 参数）的长度，悬停可看统计口径；没有有效统计时不显示。
+- 「禁用作用域」选择实际预设时，列出该预设的工具；选择「全局兜底（所有预设）」时，列出全局工具与所有预设工具的并集。
+- 实际预设下的「禁用」= 该预设自己的名单或 `"*"` 名单命中；选「可见 / 收起」会清掉该工具的禁用。若它来自 `"*"`，面板会先确认，因为会同时影响所有预设。
+- 收起是全局设置，对所有预设生效。收起走 `rules` / `keep`，禁用走 `disabled` 名单；禁用优先于收起。
+- 顶部统计当前作用域的「共 N 个 · 可见 x · 收起 y · 禁用 z」，不随搜索变化；搜索匹配工具名、摘要、原始描述。
+- 所有改动先进入同一个草稿，点顶部或底部的「保存并生效」一起保存；有未保存更改时刷新会确认。成功后写回 profile、立即应用到当前 Host，并刷新工具目录。
+- 面板不提供自定义描述、规则、keep 或预设名单的文本框；这些高级字段仍可手写 YAML。
+
+关闭「启用工具箱」只暂停「收起」，「禁用」仍独立生效；`disableEnabled: false` 则暂停「禁用」。两者都不会删除配置：列表继续显示已配置的三态，可继续编辑，总开关重新打开后恢复生效。
+
+## 配置
+
+profile 中 `id: toolbox` 的配置示例：
+
+```yaml
+enabled: true                 # 收起工具总开关
+mode: auto                    # 全局默认：auto | lazy | proxy
+rules: []                     # 收起规则；空 = 不收起任何工具
+keep: []                      # 永远保持可见，优先于 rules
+disableEnabled: true          # 禁用工具总开关（仅 YAML）
+disabled:                     # 预设 id（或 "*" 全局兜底）→ 禁用工具名
+  standard:
+    - pwsh
+    - schedule_create
+  "*":
+    - enter_worktree
+    - exit_worktree
+```
+
+高级收起规则也可以写成：
+
+```yaml
+rules:
+  - match: "docker_*"           # 精确名或含 * 的 glob
+    summary: "Docker 容器管理"    # 可选；模型侧目录摘要
+    mode: proxy                  # 可选；覆盖全局 mode
+  - match: "docker_info"
+    mode: lazy
+keep: ["docker_start"]
+```
+
+| 字段 | 类型 | 默认 | 说明 |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | 仅控制收起；`false` 时暂停收起，配置保留 |
+| `mode` | `auto` / `lazy` / `proxy` | `auto` | 收起的全局模式 |
+| `rules[].match` | string | 必填 | 工具名或含 `*` 的 glob；按顺序叠加，命中即收起 |
+| `rules[].summary` | string | 无 | 只影响模型侧工具箱目录的一句话摘要；不写则由工具描述自动生成 |
+| `rules[].mode` | `auto` / `lazy` / `proxy` | 无 | 覆盖全局 `mode` |
+| `keep` | string[] | `[]` | 精确名或 glob；命中的工具永不收起 |
+| `disableEnabled` | boolean | `true` | 仅控制禁用；`false` 时撤销/不施加限制，`disabled` 保留；改动后需重载插件行 |
+| `disabled` | Record<string, string[]> | `{}` | 预设 id 或 `"*"` → 彻底禁用的工具名；`"*"` 被所有预设继承 |
+
+`rules` 叠加：任何 `match` 命中即收纳；摘要取最后一条非空 `summary`，模式取最后一条显式 `mode`，都没有则用全局 `mode`。面板里的「收起 / 可见」只增删精确工具名规则或 keep：普通精确规则可直接撤销；通配或带自定义 `summary` / `mode` 的规则保留，用精确 keep 保护可见性，尽量不破坏高级配置。删除命中目标的通配 `keep` 时，会给当前其他命中的工具补精确 keep，未来新注册工具不再受被删通配项保护。
+
+`disabled` 与 `rules` / `keep` 相互独立；面板保存 `disabled` 时不会清空 `rules` / `keep`，保存收起设置也不会丢禁用名单。`run_code`、空名、重复项会被清理；未知或当前不存在的工具名会保留在配置里，Host 在应用限制时跳过并给出警告（这类残留项无法从面板清除，只能改 YAML）。
+
+## 禁用工具的边界
+
+- 限制注册在每个 live Agent 自己的作用域，只过滤它继承的层（预设/全局工具）。Agent 自己注册的委派/控制工具不受禁用影响，也不在本面板按预设/全局兜底展示的目录里。
+- 一个 Agent 的名单 = 所属预设自己的名单 ∪ `"*"`，不会因预设自己有名单就跳过全局兜底。
+- `run_code` 是 PTC 呈现入口，不能禁用。
+- 被禁用的工具不会出现在模型工具列表、Stowed tools 目录，也不能被 `toolbox_open` / `toolbox_call` 打开或代理。
+- 切换禁用名单立即热更新 live Agents；保存统一配置时，若同时改了普通字段导致插件行重载，新实例会从持久化配置重建同一份名单。
+- 只支持 DSH 原生工具模式；初始是 PTC（`run_code` 在工具列表里）的 Agent 会被工具箱跳过；已在工具箱里的会话不要中途切到 PTC 预设。
+
+## 两种模式
+
+| 模式 | 工具声明 | 调用方式 |
+| --- | --- | --- |
+| `lazy` | `toolbox_open` 之后把工具加回本 Agent 的工具列表 | 下一步直接调用原工具 |
+| `proxy` | 始终不变 | 用 `toolbox_call({ tool, arguments })` 间接调用原工具 |
+
+`auto` 按每个工具的模型路由能力选择：声明了 `toolUpdate` 选 `lazy`，否则 `proxy`。规则级显式 `mode` 优先于全局；全局显式 `lazy` / `proxy` 时强制生效。`lazy` 在支持 `toolUpdate` 的路由上靠原生 `defer_loading` + tool-addition 保持提示词前缀；强制用在旧路由上会改变前缀、缓存失效。`proxy` 不改工具声明，任意路由都保留前缀。插件行重载或配置修改、会话中途新增 MCP 工具都可能让缓存失效。
+
+## 关闭与卸载
+
+- 关闭收起：关掉「启用工具箱」或设 `enabled: false`。已收纳工具恢复直接可见，收起配置保留。
+- 关闭禁用：在 YAML 设 `disableEnabled: false` 并重载；已施加的限制撤销，`disabled` 保留。
+- 卸载插件：路由、监听、控制工具和禁用限制都会回收，被包裹 Agent 恢复全部工具，无需重启会话。

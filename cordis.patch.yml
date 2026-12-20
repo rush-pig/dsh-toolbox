@@ -1,0 +1,19 @@
+# dsh-toolbox: hide rarely used tools behind a one-line catalog.
+# `rules` is empty by default, so the plugin hides nothing and registers no
+# extra tool. Example of a filled-in configuration:
+#
+#   rules:
+#     - match: "docker_*"
+#       summary: "Docker 容器管理"
+#       mode: proxy
+#     - match: "docker_info"
+#       mode: lazy
+#   keep: ["docker_start"]
+- insert:
+    - id: toolbox
+      name: dsh-toolbox
+      config:
+        enabled: true
+        mode: auto
+        rules: []
+        keep: []

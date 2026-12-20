@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Toolbox",
+    "description": "Manage the tools visible to the model. Each tool can be visible, stowed or disabled: stowed tools appear to the model as a name and a one-line summary, and the model calls toolbox_open for the full usage before using them; disabled tools are hidden for the selected preset. Configure the enable switch, default mode, disable scope and each tool's state in Settings → Toolbox or on the plugin detail page."
+  }
+}

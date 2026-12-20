@@ -1,0 +1,221 @@
+/**
+ * toolbox_open / toolbox_call 的业务实现与模式判定（内部模块，由 runtime.js 委托）。
+ * 通过传入的 runtime 访问 record（controller）、配置、警告与 tools 服务。
+ */
+import { renderToolDocs } from './catalog.js'
+import { isReservedName, resolveRule, summaryFor } from './rules.js'
+
+/** 把任意抛出值转成一行可读文本。 */
+function describe(error) {
+  if (error instanceof Error) return error.message
+  try { return String(error) } catch { return 'unknown error' }
+}
+
+/** Agent 的可读标签，仅用于错误与警告。 */
+function labelOf(agent) {
+  try {
+    const id = agent?.id ?? agent?.session?.id
+    if (typeof id === 'string' && id.length > 0) return `"${id}"`
+  } catch { /* ignore */ }
+  return '(unknown)'
+}
+
+/** 读取当前路由：依次尝试 model.current()、请求头 config、静态 options。 */
+export function routeOf(runtime, agent) {
+  let source
+  try { source = agent?.model?.current?.() } catch { source = undefined }
+  if (source === undefined || source === null) {
+    try { source = agent?.session?.requestHeader?.()?.config } catch { source = undefined }
+  }
+  if (source === undefined || source === null) {
+    try { source = agent?.options } catch { source = undefined }
+  }
+  if (source === undefined || source === null || typeof source !== 'object') return undefined
+  const provider = source.provider
+  const model = source.model
+  if (typeof provider !== 'string' || provider.length === 0) return undefined
+  if (typeof model !== 'string' || model.length === 0) return undefined
+  return { provider, model }
+}
+
+/** 询问 llm 服务该路由的 toolUpdate 能力；异常警告并返回 false。 */
+export async function resolveToolUpdate(runtime, provider, model) {
+  try {
+    let llm
+    try {
+      llm = typeof runtime.ctx?.get === 'function' ? runtime.ctx.get('llm') : undefined
+      if (llm === undefined || llm === null) llm = runtime.ctx?.llm
+    } catch { llm = runtime.ctx?.llm }
+    if (llm === undefined || llm === null || typeof llm.resolveModelInfo !== 'function') return false
+    const info = await llm.resolveModelInfo(provider, model)
+    const toolUpdate = info?.toolUpdate
+    return toolUpdate === 'addition-only' || toolUpdate === 'in-history'
+  } catch (error) {
+    runtime.report(`cannot resolve model info for route ${provider}/${model}; using proxy mode (${describe(error)})`)
+    return false
+  }
+}
+
+/**
+ * 当前路由是否支持对话中追加工具（toolUpdate 为 addition-only / in-history）。
+ * 结果按 record.cache 的 `provider\0model` 键缓存为 Promise；异常警告并视为 false。
+ */
+export async function supportsToolUpdate(runtime, agent) {
+  try {
+    const record = runtime.controllerFor(agent)
+    const route = routeOf(runtime, agent)
+    if (route === undefined) return false
+    if (record === undefined) return await resolveToolUpdate(runtime, route.provider, route.model)
+    const key = `${route.provider}\u0000${route.model}`
+    let pending = record.cache.get(key)
+    if (pending === undefined) {
+      pending = resolveToolUpdate(runtime, route.provider, route.model)
+      record.cache.set(key, pending)
+    }
+    return (await pending) === true
+  } catch (error) {
+    runtime.report(`cannot determine tool-update support for agent ${labelOf(agent)} (${describe(error)})`)
+    return false
+  }
+}
+
+/** 最终生效的模式：rule.mode ?? config.mode；auto 按路由能力选 lazy，否则 proxy。 */
+export async function modeFor(runtime, agent, rule) {
+  const configured = rule?.mode ?? runtime.config?.mode ?? 'auto'
+  if (configured === 'lazy' || configured === 'proxy') return configured
+  return (await supportsToolUpdate(runtime, agent)) ? 'lazy' : 'proxy'
+}
+
+/** 把嵌套失败结果归一化成一条没有 `Error: ` 外层前缀的消息。 */
+export function failureMessage(result) {
+  let message = ''
+  if (Array.isArray(result?.content)) {
+    const texts = []
+    for (const block of result.content) {
+      if (block !== null && typeof block === 'object' && block.type === 'text' && typeof block.text === 'string') texts.push(block.text)
+    }
+    message = texts.join('\n')
+  }
+  if (message === '') {
+    const raw = result?.error?.message
+    if (typeof raw === 'string') message = raw
+  }
+  if (message === '') message = 'tool call failed'
+  if (message.startsWith('Error: ')) message = message.slice('Error: '.length)
+  if (message === '') message = 'tool call failed'
+  return message
+}
+
+/** toolbox_open：返回完整用法文档；lazy 新激活会加入 active，proxy 不改变 active。 */
+export async function openStowed(runtime, agent, name) {
+  const record = runtime.controllerFor(agent)
+  if (record === undefined) {
+    throw new Error('toolbox_open is unavailable: this agent is not wrapped by the toolbox (it may use the PTC root, or the toolbox is not active for it).')
+  }
+  if (typeof name !== 'string' || name.trim().length === 0) {
+    throw new Error('toolbox_open requires a non-empty tool name.')
+  }
+  if (isReservedName(name)) {
+    throw new Error(`"${name}" is a toolbox control tool and cannot be opened with toolbox_open.`)
+  }
+  if (record.presetHidden?.has(name) === true) {
+    throw new Error(`Unknown tool "${name}": it is not available for this agent (not exposed by its native tool root).`)
+  }
+  const definition = record.root.get(name, agent)
+  if (definition === undefined) {
+    throw new Error(`Unknown tool "${name}" in the Stowed tools catalog. Check the catalog for the exact tool name.`)
+  }
+  if (!runtime.isHidden(name)) {
+    throw new Error(`"${name}" is already directly available; it is not stowed, so toolbox_open is neither needed nor allowed.`)
+  }
+  const rule = resolveRule(runtime.config?.rules, name)
+  const mode = await modeFor(runtime, agent, rule)
+  if (runtime.controllerFor(agent) !== record) {
+    throw new Error('toolbox_open is unavailable: the toolbox was deactivated for this agent while opening the tool.')
+  }
+  const wasActive = record.active.has(name)
+  if (mode === 'lazy' && !wasActive) record.active.add(name)
+  return renderToolDocs({
+    name,
+    summary: summaryFor(definition, rule),
+    description: definition.description,
+    parameters: definition.parameters,
+    mode,
+    active: wasActive,
+  })
+}
+
+/**
+ * toolbox_call：只允许 proxy 模式的隐藏工具。嵌套批只有一条调用，id 直接复用外层
+ * exec.callId 供审批 UI 关联；不传 toolStep、不传 log，以走完整审批/策略/超时管线。
+ */
+export async function callProxied(runtime, agent, name, args, exec) {
+  const record = runtime.controllerFor(agent)
+  if (record === undefined) {
+    throw new Error('toolbox_call is unavailable: this agent is not wrapped by the toolbox (it may use the PTC root, or the toolbox is not active for it).')
+  }
+  if (typeof name !== 'string' || name.trim().length === 0) {
+    throw new Error('toolbox_call requires a non-empty tool name in "tool".')
+  }
+  if (isReservedName(name)) {
+    throw new Error(`"${name}" is a toolbox control tool and cannot be called through toolbox_call; call it directly.`)
+  }
+  if (record.presetHidden?.has(name) === true) {
+    throw new Error(`Unknown tool "${name}": it is not available for this agent (not exposed by its native tool root).`)
+  }
+  const definition = record.root.get(name, agent)
+  if (definition === undefined) {
+    throw new Error(`Unknown tool "${name}" in the Stowed tools catalog. Check the catalog for the exact tool name.`)
+  }
+  if (!runtime.isHidden(name)) {
+    throw new Error(`"${name}" is already directly available; call it directly instead of using toolbox_call.`)
+  }
+  const rule = resolveRule(runtime.config?.rules, name)
+  const mode = await modeFor(runtime, agent, rule)
+  if (runtime.controllerFor(agent) !== record) {
+    throw new Error('toolbox_call is unavailable: the toolbox was deactivated for this agent.')
+  }
+  if (mode === 'lazy') {
+    throw new Error(`"${name}" uses lazy mode and cannot be called through toolbox_call. Call toolbox_open with {"name":"${name}"} first, then call it directly on the next step.`)
+  }
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('toolbox_call requires "arguments" to be an object (omit it or pass {} for no arguments).')
+  }
+  const tools = runtime.readTools()
+  if (tools === undefined || tools === null || typeof tools.execute !== 'function') {
+    throw new Error('toolbox_call failed: the tools service is unavailable.')
+  }
+  let serialized
+  try { serialized = JSON.stringify(args) } catch (error) {
+    throw new Error(`toolbox_call requires JSON-serializable arguments (${describe(error)})`)
+  }
+  const batch = await tools.execute({
+    calls: [{ type: 'tool-call', id: exec?.callId, name, arguments: serialized }],
+    signal: exec?.signal,
+    agent,
+  })
+  if (batch === null || typeof batch !== 'object') {
+    throw new Error(`toolbox_call failed: nested execution of "${name}" returned no batch result.`)
+  }
+  if (Array.isArray(batch.additionalContexts) && typeof exec?.deferContext === 'function') {
+    for (const context of batch.additionalContexts) {
+      try { exec.deferContext(context) } catch (error) {
+        runtime.report(`cannot defer a nested context (${describe(error)})`)
+      }
+    }
+  }
+  if (batch.concluded === true && typeof exec?.concludeTurn === 'function') {
+    try { exec.concludeTurn() } catch (error) {
+      runtime.report(`cannot forward the turn conclusion (${describe(error)})`)
+    }
+  }
+  const result = Array.isArray(batch.results) ? batch.results[0]?.result : undefined
+  if (result === undefined || result === null || typeof result !== 'object') {
+    throw new Error(`toolbox_call failed: nested execution of "${name}" returned no result.`)
+  }
+  if (result.isError === true) throw new Error(failureMessage(result))
+  const content = Array.isArray(result.content) ? result.content : []
+  if (content.length === 0) return { content: [{ type: 'text', text: 'Tool completed with no output.' }] }
+  // 成功内容原样返回（保留图片等所有 block 及数组本身）。
+  return { content }
+}
