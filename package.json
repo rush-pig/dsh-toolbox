@@ -2,6 +2,7 @@
   "name": "dsh-toolbox",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Manage model-facing tools in one place: stow rarely used tools behind toolbox_open, or hard-disable tools per agent preset.",
   "exports": {
