@@ -4,7 +4,7 @@
 
 - **可见**：正常提供给模型。
 - **收起**：收进工具箱省上下文。模型在 Stowed tools 目录里只看到名字和摘要，需要时先用 `toolbox_open` 取完整用法，再按模式调用原工具。
-- **禁用**：按 Agent 预设彻底隐藏。宿主的 `tools.restrict({ deny })` 让它从模型工具列表消失，不出现在工具箱目录里，也不能通过 `toolbox_open` / `toolbox_call` 取回。
+- **禁用**：按会话模式（Agent 预设）彻底隐藏。宿主的 `tools.restrict({ deny })` 让它从模型工具列表消失，不出现在工具箱目录里，也不能通过 `toolbox_open` / `toolbox_call` 取回。
 
 原来的 `dsh-tool-disable` 已并入本插件。
 
@@ -87,7 +87,8 @@ keep: ["docker_start"]
 - `run_code` 是 PTC 呈现入口，不能禁用。
 - 被禁用的工具不会出现在模型工具列表、Stowed tools 目录，也不能被 `toolbox_open` / `toolbox_call` 打开或代理。
 - 切换禁用名单立即热更新 live Agents；保存统一配置时，若同时改了普通字段导致插件行重载，新实例会从持久化配置重建同一份名单。
-- 只支持 DSH 原生工具模式；初始是 PTC（`run_code` 在工具列表里）的 Agent 会被工具箱跳过；已在工具箱里的会话不要中途切到 PTC 预设。
+- 支持 DSH 原生工具模式和 PTC 智能体模式（DSH 0.4.1 起默认）。禁用名单在两种模式下都通过 Agent 作用域的 `tools.restrict({ deny })` 生效；PTC 下禁用面板从注册层列出程序可调用的工具，不再只看到 `run_code`。
+- PTC 下 Agent 自己层注册的工具不受 `restrict` 影响；`run_code` 不能禁用，也不出现在禁用目录里。
 
 ## 两种模式
 
@@ -97,6 +98,16 @@ keep: ["docker_start"]
 | `proxy` | 始终不变 | 用 `toolbox_call({ tool, arguments })` 间接调用原工具 |
 
 `auto` 按每个工具的模型路由能力选择：声明了 `toolUpdate` 选 `lazy`，否则 `proxy`。规则级显式 `mode` 优先于全局；全局显式 `lazy` / `proxy` 时强制生效。`lazy` 在支持 `toolUpdate` 的路由上靠原生 `defer_loading` + tool-addition 保持提示词前缀；强制用在旧路由上会改变前缀、缓存失效。`proxy` 不改工具声明，任意路由都保留前缀。插件行重载或配置修改、会话中途新增 MCP 工具都可能让缓存失效。
+
+## PTC 智能体模式
+
+DSH 0.4.1 起 Web 和桌面端默认会话模式是 PTC：模型只直接调用 `run_code`，其他工具由系统提示词里的 TypeScript SDK 声明。PTC 根不能替换，工具箱在 PTC Agent 上改为：
+
+- **收起**：用 Agent 作用域的 `tools.restrict({ deny })` 把未激活的收起工具从 SDK 和程序绑定里移除。`toolbox_open` 返回完整用法并把这个工具从 `deny` 移除，下一步 SDK 会重新声明它，模型在 `run_code` 里用 `await tools.<name>(...)` 调用。规则里的 `mode` 在 PTC 下统一按 `lazy` 处理（包括显式 `proxy`），不注册 `toolbox_call`。
+- **禁用**：仍走 `tools.restrict({ deny })`；面板读取 PTC 预设的工具时改用注册层（`tools.visible` / `getRegistration`）枚举，兼容 0.4.1 的 `run_code` 单一入口。
+- **刷新**：`tools/change` 和每步目录渲染时都会重新计算，目录段顺序早于 `tools:sdk`；已在注册表中但尚未对当前 Agent 可见的动态工具会提前 deny。
+- **边界**：PTC 下打开的收起工具只在当前 Host 进程内保持激活；Host 重启或会话在不同进程恢复后需要重新 `toolbox_open`。Agent 自己层注册的工具无法被 `restrict` 隐藏；预设租赁视图不等于带动态工具的实时 Agent 视图。
+- **模式切换**：不要在同一会话里把已被工具箱接管的原生模式切到 PTC 预设（反之 PTC 切到原生也建议新建会话）；DSH 0.4.1 已移除内置 `cordis` 预设，旧 `disabled.cordis` 名单需要在面板里迁到 `standard`（API 会给出警告）。
 
 ## 关闭与卸载
 

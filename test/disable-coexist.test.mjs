@@ -52,7 +52,7 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
   assert.equal(h.routes.length, 1)
   assert.equal(h.routes[0].path, '/toolbox-api')
   assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
-  assert.equal(h.effects.length, 9) // route + 4 disable effects + section + 2 stow listeners + stow release
+  assert.equal(h.effects.length, 10) // route + 4 disable effects + section + 3 stow listeners + stow release
   assert.ok(h.rootOf(a), 'stow must have wrapped the existing agent')
   assert.ok(h.sections.some((section) => section.name === 'toolbox:catalog'))
 
@@ -166,7 +166,7 @@ test('when disableEnabled is false the stow half alone controls visibility in th
 
   assert.equal(h.restrictCalls.length, 0)
   assert.deepEqual(h.denied(a), [])
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed']) // stow only
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change']) // stow only
   const visible = h.visible(a).sort()
   assert.deepEqual(visible, ['docker_run', 'read_file', 'toolbox_call', 'toolbox_open'])
   // docker_ps is stowed by the rule now (not restricted): catalogued and openable.

@@ -928,7 +928,7 @@ test('enabled config with rules keeps existing behavior; unload removes route, s
   assert.equal(host.sections[0].interpolate, false)
   // 2 stow listeners + 3 from the disable-by-preset half (agent/created, agent/disposed, tools/change)
   assert.deepEqual([...host.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
-  assert.equal(host.effects.length, 9) // route + 4 disable effects + section + 2 stow listeners + release
+  assert.equal(host.effects.length, 10) // route + 4 disable effects + section + 3 stow listeners + release
   assert.equal(agent.roots.length, 1)
   assert.deepEqual(agent.registeredToolDefs.map((definition) => definition.name).sort(), ['toolbox_call', 'toolbox_open'])
   assert.equal(host.globalRegisterCalls, 0)
@@ -954,7 +954,7 @@ test('a throwing webServer.register only warns; mount and the toolbox still work
   assert.ok(host.warnings.some((line) => /^toolbox: registering \/toolbox-api failed \(duplicate prefix\)/.test(line)))
   assert.equal(host.sections.length, 1)
   assert.equal(host.listeners.size, 3) // 2 stow + agent/created, agent/disposed, tools/change from the disable half
-  assert.equal(host.effects.length, 9)
+  assert.equal(host.effects.length, 10)
   assert.doesNotThrow(() => host.unload())
 })
 

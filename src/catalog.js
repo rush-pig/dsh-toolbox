@@ -20,13 +20,20 @@ function compareByName(left, right) {
   return a.length - b.length
 }
 
+/** Program-side accessor for a PTC SDK binding (`tools.name` or `tools["name"]`). */
+function bindingAccessor(name) {
+  const text = typeof name === 'string' ? name : ''
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(text) ? `tools.${text}` : `tools[${JSON.stringify(text)}]`
+}
+
 /**
  * 生成提示词里的工具箱目录：只含名字与一句话摘要，按名字码点排序。
  * 空数组（或没有合法条目）返回空串，调用方据此不注册提示词段。
  * @param {Array<{ name: string, summary?: string }>} entries
+ * @param {{ programmatic?: boolean }} [options] programmatic=true 时按 PTC 说明调用方式。
  * @returns {string}
  */
-export function buildCatalogText(entries) {
+export function buildCatalogText(entries, options = {}) {
   if (!Array.isArray(entries)) return ''
   const list = entries.filter((entry) => entry !== null && typeof entry === 'object' && typeof entry.name === 'string')
   if (list.length === 0) return ''
@@ -34,13 +41,21 @@ export function buildCatalogText(entries) {
   const sorted = [...list].sort(compareByName)
   const lines = sorted.map((entry) => `- \`${entry.name}\`: ${entry.summary ?? ''}`)
 
-  const header = [
-    '# Stowed tools',
-    '',
-    'The tools below are stowed to save context. This catalog lists only their names and short summaries, not their full descriptions or parameter schemas.',
-    '',
-    'Before first use, call `toolbox_open` with the tool name to get its full usage. Then follow the instructions returned by `toolbox_open`: call the tool directly, or use `toolbox_call`, as instructed.',
-  ]
+  const header = options?.programmatic === true
+    ? [
+      '# Stowed tools',
+      '',
+      'The tools below are stowed to save context. This catalog lists only their names and short summaries, not their full descriptions or parameter schemas.',
+      '',
+      'Before first use, call `tools.toolbox_open({ name })` inside a `run_code` program to get the tool\'s full usage. On the next step, call the tool inside `run_code` as `await tools.<name>(...)`, following the instructions returned by `toolbox_open`.',
+    ]
+    : [
+      '# Stowed tools',
+      '',
+      'The tools below are stowed to save context. This catalog lists only their names and short summaries, not their full descriptions or parameter schemas.',
+      '',
+      'Before first use, call `toolbox_open` with the tool name to get its full usage. Then follow the instructions returned by `toolbox_open`: call the tool directly, or use `toolbox_call`, as instructed.',
+    ]
 
   return [...header, '', ...lines].join('\n')
 }
@@ -53,12 +68,17 @@ export function buildCatalogText(entries) {
  * @param {{ name?: string, summary?: string, description?: string, parameters?: unknown, mode?: string, active?: boolean }} [definition]
  * @returns {string}
  */
-export function renderToolDocs({ name, summary, description, parameters, mode, active } = {}) {
+export function renderToolDocs({ name, summary, description, parameters, mode, active, programmatic = false } = {}) {
   const effectiveMode = mode === 'lazy' ? 'lazy' : 'proxy'
   const schemaText = JSON.stringify(parameters ?? {}, null, 2) ?? '{}'
 
   let howToCall
-  if (effectiveMode === 'lazy') {
+  if (programmatic === true && effectiveMode === 'lazy') {
+    const access = bindingAccessor(name)
+    howToCall = active === true
+      ? `This tool is already active. Call it inside a \`run_code\` program as \`await ${access}({...})\` with arguments matching the schema above.`
+      : `This tool has been activated for lazy use. On the next step, call it inside a \`run_code\` program as \`await ${access}({...})\` with arguments matching the schema above. Do not call it in the same \`run_code\` program as \`toolbox_open\`; it becomes available only on the next step.`
+  } else if (effectiveMode === 'lazy') {
     if (active === true) {
       howToCall = `This tool is already active. Call \`${name}\` directly with arguments matching the schema above.`
     } else {
@@ -81,6 +101,9 @@ export function renderToolDocs({ name, summary, description, parameters, mode, a
     '',
     'Parameters (JSON Schema):',
     schemaText,
+    ...(programmatic === true
+      ? ['', 'Note: in PTC mode the generated TypeScript SDK declaration is authoritative for the binding signature; parameters it omits (for example confinement controls) are not accepted through this binding.']
+      : []),
     '',
     'How to call:',
     howToCall,

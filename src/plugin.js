@@ -138,8 +138,8 @@ export function apply(ctx, config = {}) {
 
   const runtime = createRuntime({ ctx, config: normalized, warn })
   const controlTools = createToolboxTools(runtime)
-  // 控制工具不全局注册：只有成功包裹的 Agent 才在自己的 tools 层注册它们，
-  // 这样 PTC Agent 与 setRoot 失败的 Agent 看不到无法工作的工具箱工具。
+  // 控制工具不全局注册：只有成功包裹的 Agent 才在自己的 tools 层注册它们。
+  // PTC Agent 只注册 toolbox_open（PTC 没有 proxy 模式），setRoot 失败的 Agent 不注册。
   runtime.attachControlTools(controlTools)
 
   let order = FALLBACK_ORDER
@@ -173,6 +173,17 @@ export function apply(ctx, config = {}) {
       runtime.forgetAgent(payload?.agent)
     } catch { /* Agent 自身的清理会移除作用域根；这里只做记录清理 */ }
   }), 'toolbox: forget a disposed agent')
+
+  // tools/change 带着 restriction 的增删回显；runtime.refreshAll 自己防重入。
+  // 按 Agent 动态增减的工具（AgentToolRegistry.set）不触发该事件，PTC 目录在
+  // catalogFor 渲染时还会再刷新一次，赶在 tools:sdk 之前。
+  ctx.effect(() => ctx.on('tools/change', () => {
+    try {
+      runtime.refreshAll()
+    } catch (error) {
+      warn(`tools/change could not be handled (${describe(error)})`)
+    }
+  }), 'toolbox: refresh PTC stow restrictions when tools change')
 
   // 卸载/禁用：只让根透传并放弃所有权，根留在共享 store 中供重载复用。
   ctx.effect(() => () => {

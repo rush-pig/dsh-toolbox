@@ -10,8 +10,10 @@
  */
 import { sanitizeToolList } from './disable-state.js'
 import { HttpError } from './http.js'
+import { isPtcRecord, ptcAllDefinitions } from './ptc.js'
 import { autoSummary, isHiddenByConfig, isReservedName, MODES, normalizeConfig } from './rules.js'
 import { getAgentRoots } from './runtime.js'
+import { scopeVisibleDefinitions } from './tool-scope.js'
 
 /** Route prefix claimed on the Host webServer. */
 export const API_PREFIX = '/toolbox-api'
@@ -225,6 +227,10 @@ function listLiveAgents(agents) {
 function definitionsForAgent(tools, roots, agent) {
   let record
   try { record = roots.get(agent) } catch { record = undefined }
+  if (isPtcRecord(record)) {
+    try { if (typeof record.ptc?.refresh === 'function') record.ptc.refresh() } catch { /* use last snapshot */ }
+    return ptcAllDefinitions(record)
+  }
   if (record !== undefined && record !== null && typeof record.root?.getAllUnfiltered === 'function') {
     try {
       const all = readList(record.root.getAllUnfiltered(agent))
@@ -242,7 +248,7 @@ function definitionsForAgent(tools, roots, agent) {
   }
   try {
     if (tools === null || tools === undefined || typeof tools.getAll !== 'function') return []
-    return readList(tools.getAll(agent))
+    return readList(scopeVisibleDefinitions(tools, agent))
   } catch { return [] }
 }
 
@@ -293,7 +299,7 @@ export function buildPanelState(ctx, config) {
     let fallback = []
     try {
       if (tools !== null && tools !== undefined && typeof tools.getAll === 'function') {
-        fallback = readList(tools.getAll())
+        fallback = readList(scopeVisibleDefinitions(tools, undefined))
       }
     } catch { fallback = [] }
     for (const definition of fallback) add(definition)

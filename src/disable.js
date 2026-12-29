@@ -171,6 +171,10 @@ export function createToolDisableSubsystem({ ctx, config, warn }) {
     warnings.push(...catalog.warnings)
     const global = readGlobalTools(() => read('tools'))
     warnings.push(...global.warnings)
+    const presetIds = new Set(catalog.presets.map((preset) => preset.id))
+    if (state.keys().includes('cordis') && !presetIds.has('cordis')) {
+      warnings.push('the "cordis" disabled bucket no longer matches a declared preset in DSH 0.4.1+: legacy creator-mode sessions now compose preset "standard"; copy those tool names into the "standard" bucket to keep them disabled')
+    }
     return {
       ok: true,
       // Read-only live state of the master switch: lets the UI say "disabled

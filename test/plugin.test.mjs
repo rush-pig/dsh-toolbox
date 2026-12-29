@@ -142,7 +142,7 @@ test('registers one prompt section and two listeners, and wraps existing agents 
   assert.equal(typeof w.sections[0].text, 'function')
   // 2 stow listeners + 3 from the disable-by-preset half (agent/created, agent/disposed, tools/change)
   assert.deepEqual([...w.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
-  assert.equal(w.effects.length, 9) // route + 4 disable effects + section + 2 stow listeners + release
+  assert.equal(w.effects.length, 10) // route + 4 disable effects + section + 3 stow listeners + release
   assert.equal(w.routes.length, 1)
   assert.equal(w.routes[0].path, '/toolbox-api')
   assert.equal(w.setRootCalls.length, 1)
@@ -308,7 +308,7 @@ test('a legacy header without both control tools hides tools instead of activati
   assert.equal(legacyRecord.active.size, 0)
 })
 
-test('PTC agents get no control tools and keep their original tools', () => {
+test('PTC agents get only toolbox_open as an own control tool and keep their native root untouched', () => {
   const w = createWorld({ tools: [tool('docker_ps'), tool('read_file')] })
   const a = w.addAgent('a')
   apply(w.ctx, { rules: [{ match: 'docker_*' }] })
@@ -319,11 +319,11 @@ test('PTC agents get no control tools and keep their original tools', () => {
   const before = w.visible(ptc).sort()
   assert.deepEqual(before, ['docker_ps', 'read_file', 'run_code'])
   assert.doesNotThrow(() => w.emit('agent/created', { agent: ptc }))
-  assert.equal(w.states.get(ptc), undefined)
-  assert.equal(w.registerCalls.filter((c) => c.agent === ptc).length, 0)
-  assert.deepEqual(w.visible(ptc).sort(), before) // 无 toolbox_open/call，原有工具原样
-  assert.ok(!w.visible(ptc).includes('toolbox_open'))
-  assert.match(w.warnings.at(-1), /^toolbox: .*uses the PTC root; the toolbox only supports native mode and was skipped/)
+  assert.equal(w.states.get(ptc), undefined) // 不 setRoot，PTC 根保持不动
+  assert.deepEqual(w.layerNames(ptc), ['toolbox_open'])
+  assert.equal(w.registerCalls.filter((c) => c.agent === ptc).length, 1)
+  assert.deepEqual(w.visible(ptc).sort(), ['docker_ps', 'read_file', 'run_code', 'toolbox_open'])
+  assert.ok(!w.visible(ptc).includes('toolbox_call'))
 })
 
 test('zero-match rules warn once per agent; matching rules do not emit that warning', () => {

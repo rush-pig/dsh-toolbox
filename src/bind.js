@@ -1,9 +1,11 @@
 /**
  * 过滤根的绑定逻辑（内部模块，由 runtime.js 委托）。
- * - 新建 record：探测原生/PTC 根、setRoot、计算原生 allow 排除集 presetHidden、注册控制工具；
+ * - 原生 Agent：探测根、setRoot 自定义过滤根、计算原生 allow 排除集 presetHidden、注册两个控制工具；
+ * - PTC Agent：不替换根，用 Agent 作用域的 tools.restrict 收起工具，只注册 toolbox_open；
  * - 复用 record：接管 owner、保留 active/presetHidden、重新注册控制工具；
  * - 卸载/销毁：释放控制工具、放弃所有权、让根透传（永不 dispose setRoot 的根）。
  */
+import { createPtcState, forgetPtcState, isPtcRecord, liftPtcRestriction, ptcAllDefinitions, PTC_KIND, refreshPtc } from './ptc.js'
 import { createToolboxRoot } from './root.js'
 
 /** 把任意抛出值转成一行可读文本。 */
@@ -40,12 +42,16 @@ export function registerControls(runtime, record) {
   const pair = runtime.controlTools
   const agentTools = record?.agent?.ctx?.tools
   releaseControls(record)
-  if (pair === undefined || pair === null || pair.openTool === undefined || pair.callTool === undefined) return true
+  if (pair === undefined || pair === null || pair.openTool === undefined) return true
   if (agentTools === undefined || agentTools === null || typeof agentTools.register !== 'function') return true
+  // PTC agents only call tools through run_code programs: a proxy control tool
+  // cannot invoke a binding that this step's SDK did not declare, so PTC
+  // registers toolbox_open only.
+  const controls = isPtcRecord(record) ? [pair.openTool] : [pair.openTool, pair.callTool]
+  if (controls.some((tool) => tool === undefined || tool === null)) return true
   const disposers = []
   try {
-    disposers.push(agentTools.register(pair.openTool))
-    disposers.push(agentTools.register(pair.callTool))
+    for (const tool of controls) disposers.push(agentTools.register(tool))
   } catch (error) {
     for (const dispose of disposers) {
       try { if (typeof dispose === 'function') dispose() } catch { /* ignore */ }
@@ -62,7 +68,9 @@ export function registerControls(runtime, record) {
 export function warnWhenNothingHidden(runtime, agent, record) {
   try {
     if (runtime.emptyWarned.has(agent)) return
-    const all = record.root.getAllUnfiltered(agent)
+    // PTC may proactively deny rule-matched names not visible to this Agent yet.
+    if (isPtcRecord(record) && (record.ptc?.denied?.size ?? 0) > 0) return
+    const all = isPtcRecord(record) ? ptcAllDefinitions(record) : record.root.getAllUnfiltered(agent)
     const list = Array.isArray(all) ? all : []
     if (list.some((definition) => runtime.isHidden(definition?.name))) return
     runtime.emptyWarned.add(agent)
@@ -94,7 +102,7 @@ export function restoreActive(runtime, agent, active) {
   }
 }
 
-/** 为一个 Agent 安装或接管过滤根；返回 record 或 undefined（失败仅 report）。 */
+/** 为一个 Agent 安装或接管过滤根（原生）或收起限制（PTC）；返回 record 或 undefined（失败仅 report）。 */
 export function installAgent(runtime, agent) {
   try {
     if (runtime.disposed) return undefined
@@ -119,7 +127,12 @@ export function installAgent(runtime, agent) {
         runtime.live.delete(existing)
         existing.owner = null
         existing.bypass = true
+        if (isPtcRecord(existing)) liftPtcRestriction(runtime, existing)
         return undefined
+      }
+      if (isPtcRecord(existing)) {
+        existing.ptc = createPtcState(runtime, existing, existing.ptc)
+        refreshPtc(runtime, existing)
       }
       warnWhenNothingHidden(runtime, agent, existing)
       return existing
@@ -146,17 +159,29 @@ export function installAgent(runtime, agent) {
       runtime.report(`cannot read the tool list of agent ${labelOf(agent)}; skipped (${describe(error)})`)
       return undefined
     }
-    // PTC 根以 run_code 作为程序入口：保持原样并提示不支持，不安装任何东西。
-    if (listed.some((tool) => tool !== null && typeof tool === 'object' && tool.name === 'run_code')) {
-      runtime.report(`agent ${labelOf(agent)} uses the PTC root; the toolbox only supports native mode and was skipped`)
-      return undefined
-    }
+    // PTC 根只直接暴露 run_code：不替换根，改用 Agent 作用域的 tools.restrict 收起工具。
+    const ptcRoot = listed.some((tool) => tool !== null && typeof tool === 'object' && tool.name === 'run_code')
 
     const active = new Set()
-    restoreActive(runtime, agent, active)
+    if (!ptcRoot) restoreActive(runtime, agent, active)
     // setRoot 前原生根可见的名字；之后多出来的就是被原生 allow 白名单拦掉的已注册工具。
     const beforeNames = new Set(listed.map((tool) => tool?.name))
-    const record = { agent, root: undefined, active, owner: runtime, bypass: false, cache: new Map(), presetHidden: new Set(), controlDisposers: [] }
+    const record = { agent, kind: ptcRoot ? PTC_KIND : undefined, root: undefined, active, owner: runtime, bypass: false, cache: new Map(), presetHidden: new Set(), controlDisposers: [] }
+    if (ptcRoot) {
+      record.ptc = createPtcState(runtime, record)
+      if (!registerControls(runtime, record)) {
+        record.owner = null
+        record.bypass = true
+        runtime.records.set(agent, record)
+        return undefined
+      }
+      runtime.records.set(agent, record)
+      runtime.controllers.set(agent, record)
+      runtime.live.add(record)
+      refreshPtc(runtime, record)
+      warnWhenNothingHidden(runtime, agent, record)
+      return record
+    }
     record.root = createToolboxRoot({
       isHidden: (name) => {
         if (record.presetHidden?.has(name) === true) return true
@@ -218,6 +243,7 @@ export function forgetAgent(runtime, agent) {
     runtime.live.delete(record)
     if (runtime.records.get(agent) === record) runtime.records.delete(agent)
     releaseControls(record)
+    if (isPtcRecord(record)) forgetPtcState(runtime, record)
     if (record.owner === runtime) {
       record.owner = null
       record.bypass = true
@@ -238,6 +264,7 @@ export function disposeAll(runtime) {
       try { runtime.controllers.delete(record.agent) } catch { /* ignore */ }
       if (record.owner === runtime) {
         releaseControls(record)
+        if (isPtcRecord(record)) liftPtcRestriction(runtime, record)
         record.owner = null
         record.bypass = true
         record.cache.clear()
@@ -257,6 +284,7 @@ export function attachControls(runtime, tools) {
       if (registerControls(runtime, record)) continue
       runtime.controllers.delete(record.agent)
       runtime.live.delete(record)
+      if (isPtcRecord(record)) liftPtcRestriction(runtime, record)
       record.owner = null
       record.bypass = true
     }

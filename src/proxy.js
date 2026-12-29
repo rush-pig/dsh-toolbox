@@ -3,6 +3,7 @@
  * 通过传入的 runtime 访问 record（controller）、配置、警告与 tools 服务。
  */
 import { renderToolDocs } from './catalog.js'
+import { isPtcRecord, ptcDefinitionFor } from './ptc.js'
 import { isReservedName, resolveRule, summaryFor } from './rules.js'
 
 /** 把任意抛出值转成一行可读文本。 */
@@ -81,6 +82,9 @@ export async function supportsToolUpdate(runtime, agent) {
 
 /** 最终生效的模式：rule.mode ?? config.mode；auto 按路由能力选 lazy，否则 proxy。 */
 export async function modeFor(runtime, agent, rule) {
+  // PTC programs only receive the bindings declared for their step: opening a
+  // tool lifts its stow restriction so the next step's SDK includes it.
+  if (isPtcRecord(runtime.controllerFor(agent))) return 'lazy'
   const configured = rule?.mode ?? runtime.config?.mode ?? 'auto'
   if (configured === 'lazy' || configured === 'proxy') return configured
   return (await supportsToolUpdate(runtime, agent)) ? 'lazy' : 'proxy'
@@ -110,7 +114,7 @@ export function failureMessage(result) {
 export async function openStowed(runtime, agent, name) {
   const record = runtime.controllerFor(agent)
   if (record === undefined) {
-    throw new Error('toolbox_open is unavailable: this agent is not wrapped by the toolbox (it may use the PTC root, or the toolbox is not active for it).')
+    throw new Error('toolbox_open is unavailable: this agent is not wrapped by the toolbox (the toolbox is not active for it).')
   }
   if (typeof name !== 'string' || name.trim().length === 0) {
     throw new Error('toolbox_open requires a non-empty tool name.')
@@ -119,22 +123,46 @@ export async function openStowed(runtime, agent, name) {
     throw new Error(`"${name}" is a toolbox control tool and cannot be opened with toolbox_open.`)
   }
   if (record.presetHidden?.has(name) === true) {
-    throw new Error(`Unknown tool "${name}": it is not available for this agent (not exposed by its native tool root).`)
+    throw new Error(`Unknown tool "${name}": it is not available for this agent (not exposed by its tool root).`)
   }
-  const definition = record.root.get(name, agent)
+  const ptc = isPtcRecord(record)
+  let definition = ptc ? ptcDefinitionFor(record, name) : record.root.get(name, agent)
   if (definition === undefined) {
-    throw new Error(`Unknown tool "${name}" in the Stowed tools catalog. Check the catalog for the exact tool name.`)
+    throw new Error(ptc
+      ? `Unknown tool "${name}" for this agent: it is not a tool the toolbox can stow in the current tool scope. Check the catalog for the exact tool name.`
+      : `Unknown tool "${name}" in the Stowed tools catalog. Check the catalog for the exact tool name.`)
   }
   if (!runtime.isHidden(name)) {
     throw new Error(`"${name}" is already directly available; it is not stowed, so toolbox_open is neither needed nor allowed.`)
   }
   const rule = resolveRule(runtime.config?.rules, name)
-  const mode = await modeFor(runtime, agent, rule)
+  const mode = ptc ? 'lazy' : await modeFor(runtime, agent, rule)
   if (runtime.controllerFor(agent) !== record) {
     throw new Error('toolbox_open is unavailable: the toolbox was deactivated for this agent while opening the tool.')
   }
   const wasActive = record.active.has(name)
-  if (mode === 'lazy' && !wasActive) record.active.add(name)
+  if (mode === 'lazy' && !wasActive) {
+    record.active.add(name)
+    if (ptc && typeof record.ptc?.refresh === 'function') record.ptc.refresh()
+  }
+  if (ptc) {
+    // The cached definition can be stale or the tool can be held by another
+    // restriction: confirm the target is actually visible in this Agent scope
+    // after the activation refresh before reporting success.
+    let fresh
+    try {
+      const tools = runtime.readTools()
+      fresh = typeof tools?.getRegistration === 'function' ? tools.getRegistration(name, agent) : undefined
+    } catch { fresh = undefined }
+    if (fresh === null || fresh === undefined || typeof fresh !== 'object') {
+      if (!wasActive) {
+        record.active.delete(name)
+        if (typeof record.ptc?.refresh === 'function') record.ptc.refresh()
+      }
+      throw new Error(`"${name}" is not available for this agent right now (it may be disabled, removed, or replaced); the tool was not opened.`)
+    }
+    definition = fresh
+  }
   return renderToolDocs({
     name,
     summary: summaryFor(definition, rule),
@@ -142,6 +170,7 @@ export async function openStowed(runtime, agent, name) {
     parameters: definition.parameters,
     mode,
     active: wasActive,
+    programmatic: ptc,
   })
 }
 
@@ -160,8 +189,11 @@ export async function callProxied(runtime, agent, name, args, exec) {
   if (isReservedName(name)) {
     throw new Error(`"${name}" is a toolbox control tool and cannot be called through toolbox_call; call it directly.`)
   }
+  if (isPtcRecord(record)) {
+    throw new Error(`"${name}" cannot be called through toolbox_call in PTC mode: PTC programs only see the tools declared for their step. Call toolbox_open first, then call the tool inside run_code on the next step.`)
+  }
   if (record.presetHidden?.has(name) === true) {
-    throw new Error(`Unknown tool "${name}": it is not available for this agent (not exposed by its native tool root).`)
+    throw new Error(`Unknown tool "${name}": it is not available for this agent (not exposed by its tool root).`)
   }
   const definition = record.root.get(name, agent)
   if (definition === undefined) {

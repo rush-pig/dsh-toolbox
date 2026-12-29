@@ -1,5 +1,5 @@
 /**
- * ToolboxRuntime：为每个原生 Agent 安装过滤根并管理根的生命周期。
+ * ToolboxRuntime：为每个 Agent 安装过滤根（原生）或收起限制（PTC）并管理生命周期。
  *
  * 关键约定（见 DESIGN.md）：setRoot 的 disposer 不会回退原根，根一旦选中就必须
  * 保留到 Agent 销毁。因此根、active、presetHidden、控制工具 disposer 都存在
@@ -9,6 +9,7 @@
  */
 import { attachControls, describe, disposeAll as releaseRuntime, forgetAgent as forgetRuntime, installAgent as installRuntime, restoreActive as restoreRuntimeActive } from './bind.js'
 import { buildCatalogText } from './catalog.js'
+import { isPtcRecord, ptcHiddenDefinitions } from './ptc.js'
 import { callProxied, modeFor, openStowed, routeOf, supportsToolUpdate } from './proxy.js'
 import { isReservedName, matchesPattern, resolveRule, summaryFor } from './rules.js'
 
@@ -48,6 +49,8 @@ export class ToolboxRuntime {
     /** 由 attachControlTools() 注入的两个控制工具定义，安装/接管时注册到 Agent 自己的层。 */
     this.controlTools = undefined
     this.disposed = false
+    /** >0 while a PTC restriction refresh is running; ignores our own tools/change echo. */
+    this.refreshing = 0
   }
 
   /** 调用外部警告函数；它自身抛错也绝不能影响调用方。 */
@@ -112,6 +115,24 @@ export class ToolboxRuntime {
     releaseRuntime(this)
   }
 
+  /** True while a PTC refresh mutation is in flight (the `tools/change` guard). */
+  isRefreshing() {
+    return (this.refreshing ?? 0) > 0
+  }
+
+  /** Recompute every live PTC record (called after `tools/change`). */
+  refreshAll() {
+    if (this.disposed || this.isRefreshing()) return
+    try {
+      for (const record of [...this.live]) {
+        if (record.owner !== this || !isPtcRecord(record)) continue
+        if (typeof record.ptc?.refresh === 'function') record.ptc.refresh()
+      }
+    } catch (error) {
+      this.report(`cannot refresh the PTC stow restrictions (${describe(error)})`)
+    }
+  }
+
   /** 注入两个控制工具定义；此后每个成功绑定的 Agent 在自己的 tools 层注册它们。 */
   attachControlTools(tools) {
     attachControls(this, tools)
@@ -172,7 +193,17 @@ export class ToolboxRuntime {
       if (agent === undefined) return ''
       const record = this.controllerFor(agent)
       if (record === undefined) return ''
-      const all = record.root.getAllUnfiltered(agent)
+      const ptc = isPtcRecord(record)
+      let all
+      if (ptc) {
+        // Rendered during systemPrompt.assemble before the PTC SDK section
+        // (orders 3100 < 5000); refreshing here keeps the step's SDK in sync
+        // even when a provider updated its per-agent set without tools/change.
+        if (typeof record.ptc?.refresh === 'function') record.ptc.refresh()
+        all = ptcHiddenDefinitions(this, record)
+      } else {
+        all = record.root.getAllUnfiltered(agent)
+      }
       const entries = []
       for (const definition of Array.isArray(all) ? all : []) {
         const name = definition?.name
@@ -181,7 +212,7 @@ export class ToolboxRuntime {
         const rule = resolveRule(this.config?.rules, name)
         entries.push({ name, summary: summaryFor(definition, rule) })
       }
-      return buildCatalogText(entries)
+      return buildCatalogText(entries, { programmatic: ptc })
     } catch (error) {
       this.report(`cannot build the stowed tools catalog (${describe(error)})`)
       return ''

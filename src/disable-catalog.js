@@ -5,7 +5,10 @@
  * Two views, both read live on every request (never cached):
  *
  *  1. PER PRESET — `agentPresets.acquireScope(id)` leases the preset's exact
- *     revision, and `tools.getAll(scope.key)` lists the tools that scope sees.
+ *     revision, and the scope's registrations list the tools that scope sees.
+ *     Under a PTC root `tools.getAll` only returns `run_code`, so the shared
+ *     tool-scope helper resolves the real registrations through
+ *     `tools.visible` / `getRegistration` instead (DSH 0.4.1+).
  *     This is the same lease mechanism the session controller uses to list a
  *     preset's skills, and it is the only supported way to read a preset's tool
  *     surface WITHOUT creating an Agent. The lease must be released
@@ -30,6 +33,7 @@
  * `tools: []` plus a warning, never an empty response for every other preset.
  */
 import { RESERVED_TOOL } from './disable-state.js'
+import { scopeVisibleDefinitions } from './tool-scope.js'
 
 /** Message of an unknown thrown value. */
 function describe(error) {
@@ -89,8 +93,8 @@ async function readPresetTools(service, id, getTools) {
   const lease = await service.acquireScope(id)
   try {
     const tools = getTools()
-    if (tools === null || tools === undefined || typeof tools.getAll !== 'function') return []
-    return projectToolSchemas(tools.getAll(lease.key))
+    if (tools === null || tools === undefined) return []
+    return projectToolSchemas(scopeVisibleDefinitions(tools, lease.key))
   } finally {
     // Non-negotiable: an unreleased lease pins the preset revision forever.
     try {
@@ -182,7 +186,7 @@ export function readGlobalTools(getTools) {
     return { tools: [], warnings }
   }
   try {
-    return { tools: projectToolSchemas(tools.getAll()), warnings }
+    return { tools: projectToolSchemas(scopeVisibleDefinitions(tools, undefined)), warnings }
   } catch (error) {
     warnings.push(`reading the global tool list failed: ${describe(error)}`)
     return { tools: [], warnings }

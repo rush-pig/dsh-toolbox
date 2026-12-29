@@ -80,10 +80,10 @@ test('installs a filtered root on agent.ctx.tools and hides matched tools', () =
   assert.equal(h.setRootCalls.length, 1); assert.deepEqual(h.visible(agent), ['read_file']); assert.equal(record.root.get('docker_ps', agent).name, 'docker_ps'); assert.equal(h.warnings.length, 0)
 })
 
-test('skips PTC roots with a warning, and turns probe/install failures into warnings only', () => {
-  const h = makeHarness({ rules: [{ match: 'docker_*' }] }, { tools: [...DOCKER, tool('run_code')] }); const ptc = h.makeAgent('ptc'); assert.equal(h.runtime.installAgent(ptc), undefined)
-  assert.equal(h.setRootCalls.length, 0); assert.equal(h.warnings.length, 1); assert.match(h.warnings[0], /agent "ptc" uses the PTC root; the toolbox only supports native mode and was skipped/)
-  assert.deepEqual(h.layer(ptc), []); assert.equal(h.runtime.installAgent(null), undefined); assert.equal(h.runtime.installAgent({ id: 'no-ctx' }), undefined); assert.equal(h.warnings.length, 1)
+test('wraps PTC roots without replacing the root, and turns probe/install failures into warnings only', () => {
+  const h = makeHarness({ rules: [{ match: 'docker_*' }] }, { tools: [...DOCKER, tool('run_code')] }); const ptc = h.makeAgent('ptc'); const ptcRecord = h.runtime.installAgent(ptc)
+  assert.ok(ptcRecord); assert.equal(ptcRecord.kind, 'ptc'); assert.equal(h.setRootCalls.length, 0); assert.equal(h.warnings.length, 0)
+  assert.equal(h.store.get(ptc), ptcRecord); assert.equal(h.runtime.installAgent(null), undefined); assert.equal(h.runtime.installAgent({ id: 'no-ctx' }), undefined); assert.equal(h.warnings.length, 0)
   const h2 = makeHarness({ rules: [{ match: 'docker_*' }] }, { tools: DOCKER }); const probe = h2.makeAgent('probe')
   h2.runtime.ctx.tools.getAll = () => { throw new Error('no root installed') }
   assert.equal(h2.runtime.installAgent(probe), undefined); assert.match(h2.warnings.at(-1), /no root installed/); const h3 = makeHarness({ rules: [{ match: 'docker_*' }] }, { tools: DOCKER })
@@ -369,9 +369,11 @@ test('control tools register only on wrapped agents, are released on unload/disp
   assert.deepEqual(h.layer(a).sort(), ['toolbox_call', 'toolbox_open']); assert.deepEqual(h.visible(a).sort(), ['read_file', 'toolbox_call', 'toolbox_open'])
   // setRoot 失败的 Agent：零控制工具注册
   const bad = h.makeAgent('bad'); bad.ctx.tools.setRoot = () => { throw new Error('setRoot boom') }; assert.equal(h.runtime.installAgent(bad), undefined); assert.deepEqual(h.layer(bad), []); assert.ok(!h.visible(bad).includes('toolbox_open'))
-  // PTC Agent：零控制工具注册，tools 保持原样（只有宿主工具）
-  const runCode = tool('run_code'); h.registered.push(runCode); const ptc = h.makeAgent('ptc'); assert.equal(h.runtime.installAgent(ptc), undefined)
-  assert.deepEqual(h.layer(ptc), []); assert.ok(!h.visible(ptc).includes('toolbox_open')); assert.deepEqual(h.visible(ptc).sort(), ['docker_ps', 'docker_run', 'read_file', 'run_code'])
+  // PTC Agent：只注册 toolbox_open，不替换根，宿主工具保持原样
+  const runCode = tool('run_code'); h.registered.push(runCode); const ptc = h.makeAgent('ptc'); const ptcRecord = h.runtime.installAgent(ptc); assert.ok(ptcRecord)
+  assert.deepEqual(h.layer(ptc), ['toolbox_open']); assert.ok(h.visible(ptc).includes('toolbox_open')); assert.ok(!h.visible(ptc).includes('toolbox_call'))
+  assert.deepEqual(h.visible(ptc).sort(), ['docker_ps', 'docker_run', 'read_file', 'run_code', 'toolbox_open'])
+  assert.equal(h.setRootCalls.filter((c) => c.agent === ptc).length, 0)
   h.registered.splice(h.registered.indexOf(runCode), 1) // 之后的断言只关心原工具集
   // 卸载：释放控制工具（disposer 被调用），根透传，不 dispose 根
   h.runtime.disposeAll(); assert.equal(record.controlDisposers.length, 0); assert.deepEqual(h.layer(a), []); assert.equal(a.rootDisposeCalls, 0)

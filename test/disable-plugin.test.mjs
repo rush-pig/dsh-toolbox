@@ -123,8 +123,8 @@ test('disableEnabled:false at mount applies nothing and registers no disable lis
   // no disable unload effect: only stow is wired.
   assert.equal(h.restrictCalls.length, 0)
   assert.deepEqual(h.denied(a), [])
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed'])
-  assert.equal(h.effects.length, 5) // route + section + 2 stow listeners + stow release
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
+  assert.equal(h.effects.length, 6) // route + section + 3 stow listeners (incl. tools/change refresh) + stow release
   assert.ok(h.rootOf(a)) // stow still wrapped the agent
   // Stow works; the retained disabled table is NOT applied because the master switch is off.
   assert.ok(!h.visible(a).includes('docker_ps'))
