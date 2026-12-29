@@ -51,29 +51,21 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
   // One prefix route, both subsystems wired.
   assert.equal(h.routes.length, 1)
   assert.equal(h.routes[0].path, '/toolbox-api')
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
-  assert.equal(h.effects.length, 10) // route + 4 disable effects + section + 3 stow listeners + stow release
-  assert.ok(h.rootOf(a), 'stow must have wrapped the existing agent')
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change'])
+  assert.equal(h.effects.length, 11) // route + 4 disable effects + section + 4 stow listeners + stow release
+  assert.equal(h.restrictionCount(a), 2, 'stow and disable must both install a scoped restriction')
   assert.ok(h.sections.some((section) => section.name === 'toolbox:catalog'))
 
   // The restrictor was called with the preset bucket; docker_ps is restricted live.
   assert.ok(h.restrictCalls.some((call) => call.agent === a && call.deny.includes('docker_ps')))
-  assert.deepEqual(h.denied(a), ['docker_ps'])
+  assert.deepEqual(h.allDenied(a), ['docker_info', 'docker_ps'])
   // It no longer appears in the inherited layer for this Agent.
-  assert.deepEqual(h.inheritedVisible(a).sort(), ['docker_info', 'docker_run', 'read_file'])
+  assert.deepEqual(h.inheritedVisible(a).sort(), ['docker_run', 'read_file'])
   // Model-facing list: stow hides docker_info/docker_ps, keep leaves docker_run, control tools on top.
   const visible = h.visible(a).sort()
   assert.deepEqual(visible, ['docker_run', 'read_file', 'toolbox_call', 'toolbox_open'])
   assert.ok(!visible.includes('docker_ps'))
   assert.ok(!visible.includes('docker_info'))
-
-  // The root's unfiltered view also lost the restricted tool (so it cannot be catalogued/opened).
-  const root = h.rootOf(a)
-  const unfiltered = root.getAllUnfiltered(a).map((definition) => definition.name).sort()
-  assert.ok(!unfiltered.includes('docker_ps'))
-  assert.ok(unfiltered.includes('docker_info'))
-  assert.ok(unfiltered.includes('docker_run'))
-  assert.ok(unfiltered.includes('read_file'))
 
   // Stow catalog lists the stowed, NOT-disabled tool only.
   const text = sectionOf(h).text({ scope: a })
@@ -85,8 +77,8 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
   // toolbox_open / toolbox_call refuse the restricted tool, while stow still works for docker_info.
   const openTool = ownTool(h, a, 'toolbox_open')
   const callTool = ownTool(h, a, 'toolbox_call')
-  await assert.rejects(() => openTool.execute({ name: 'docker_ps' }, { agent: a }), /Unknown tool/)
-  await assert.rejects(() => callTool.execute({ tool: 'docker_ps', arguments: {} }, { agent: a }), /Unknown tool/)
+  await assert.rejects(() => openTool.execute({ name: 'docker_ps' }, { agent: a }), /not available for this agent right now/)
+  await assert.rejects(() => callTool.execute({ tool: 'docker_ps', arguments: {} }, { agent: a }), /disabled for this agent/)
   const docs = await openTool.execute({ name: 'docker_info' }, { agent: a })
   assert.match(docs, /Tool: docker_info/)
   assert.match(docs, /toolbox_call/)
@@ -103,22 +95,20 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
   assert.equal(post.body.presets.find((preset) => preset.id === 'standard').tools.find((entry) => entry.name === 'docker_ps').disabled, false)
 
   // Live restriction replaced: docker_ps is allowed again (stow-hidden, catalogued); read_file is gone.
-  assert.deepEqual(h.denied(a), ['read_file'])
+  assert.deepEqual(h.allDenied(a), ['docker_info', 'docker_ps', 'read_file'])
   const afterVisible = h.visible(a).sort()
   assert.deepEqual(afterVisible, ['docker_run', 'toolbox_call', 'toolbox_open'])
   const afterText = sectionOf(h).text({ scope: a })
   assert.match(afterText, /docker_ps/) // stowed again (rule docker_*), so it is catalogued
   assert.match(afterText, /docker_info/)
   assert.doesNotMatch(afterText, /read_file/) // disabled → not in the inherited source at all
-  const afterUnfiltered = h.rootOf(a).getAllUnfiltered(a).map((definition) => definition.name)
-  assert.ok(!afterUnfiltered.includes('read_file'))
-  assert.ok(afterUnfiltered.includes('docker_ps'))
+  assert.deepEqual(h.inheritedVisible(a), ['docker_run'])
 
   // docker_ps can be opened again (the restriction was lifted); read_file cannot (restricted).
   const docsAgain = await openTool.execute({ name: 'docker_ps' }, { agent: a })
   assert.match(docsAgain, /Tool: docker_ps/)
-  await assert.rejects(() => openTool.execute({ name: 'read_file' }, { agent: a }), /Unknown tool/)
-  await assert.rejects(() => callTool.execute({ tool: 'read_file', arguments: {} }, { agent: a }), /Unknown tool/)
+  await assert.rejects(() => openTool.execute({ name: 'read_file' }, { agent: a }), /not available for this agent right now/)
+  await assert.rejects(() => callTool.execute({ tool: 'read_file', arguments: {} }, { agent: a }), /disabled for this agent/)
 
   // Persistence RMW: only disabled changed; every stow field + disableEnabled kept.
   assert.deepEqual(h.stored(), { ...CONFIG, disabled: { standard: ['read_file'] } })
@@ -126,8 +116,8 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
   // ---- a new Agent created after the hot update ---------------------------
   const b = h.addAgent('a2', { presetId: 'standard' })
   assert.doesNotThrow(() => h.emit('agent/created', { agent: b }))
-  assert.deepEqual(h.denied(b), ['read_file'])
-  assert.ok(h.rootOf(b))
+  assert.deepEqual(h.allDenied(b), ['docker_info', 'docker_ps', 'read_file'])
+  assert.equal(h.restrictionCount(b), 2)
   assert.ok(!h.visible(b).includes('read_file'))
   assert.deepEqual(h.visible(b).sort(), ['docker_run', 'toolbox_call', 'toolbox_open'])
   const textB = sectionOf(h).text({ scope: b })
@@ -137,14 +127,14 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
 
   // ---- disposing an Agent lifts its restriction & forgets the stow record --
   h.disposeAgent(a)
-  assert.deepEqual(h.denied(a), [])
+  assert.deepEqual(h.allDenied(a), [])
   await h.runMicrotasks()
 
   // ---- unload lifts everything: restrictions, route, section, listeners ----
   h.unload()
-  assert.deepEqual(h.denied(b), [])
+  assert.deepEqual(h.allDenied(b), [])
   await h.runMicrotasks()
-  assert.deepEqual(h.denied(b), [])
+  assert.deepEqual(h.allDenied(b), [])
   assert.equal(h.routes.length, 0)
   assert.equal(h.sections.length, 0)
   for (const set of h.listeners.values()) assert.equal(set.size, 0)
@@ -155,7 +145,7 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
     assert.ok(visibleAfterUnload.includes(name), `after unload ${name} should be visible again, got ${visibleAfterUnload.join(',')}`)
   }
   // No restriction fiber was left behind on the disposed first agent either.
-  assert.deepEqual(h.denied(a), [])
+  assert.deepEqual(h.allDenied(a), [])
 })
 
 test('when disableEnabled is false the stow half alone controls visibility in the same apply (no restrictor calls)', () => {
@@ -165,8 +155,8 @@ test('when disableEnabled is false the stow half alone controls visibility in th
   apply(h.ctx, config)
 
   assert.equal(h.restrictCalls.length, 0)
-  assert.deepEqual(h.denied(a), [])
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change']) // stow only
+  assert.deepEqual(h.allDenied(a), ['docker_info', 'docker_ps'])
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change']) // stow only
   const visible = h.visible(a).sort()
   assert.deepEqual(visible, ['docker_run', 'read_file', 'toolbox_call', 'toolbox_open'])
   // docker_ps is stowed by the rule now (not restricted): catalogued and openable.

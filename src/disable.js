@@ -35,7 +35,7 @@
  */
 import { readGlobalTools, readPresetCatalog } from './disable-catalog.js'
 import { createConfigWriter } from './disable-persist.js'
-import { createRestrictor } from './disable-policy.js'
+import { createRestrictor, presetIdOf } from './disable-policy.js'
 import { readSettings } from './disable-settings.js'
 import { DisabledState, FALLBACK_KEY, missingNames } from './disable-state.js'
 import { API_PREFIX } from './panel-state.js'
@@ -268,5 +268,20 @@ export function createToolDisableSubsystem({ ctx, config, warn }) {
     return true
   }
 
-  return { state, restrictor, settings, buildState, updateState, applyDisabled }
+  /**
+   * Whether the disable table hides `name` for this Agent. The stow half uses
+   * this to keep disabled tools out of its catalog and proxy path (the disable
+   * restriction itself is enforced in the Agent scope).
+   */
+  const isDisabledForAgent = (agent, name) => {
+    try {
+      if (typeof name !== 'string' || name.length === 0) return false
+      if (!settings().enabled) return false
+      return state.denyFor(presetIdOf(agent, () => read('agentPresets'))).includes(name)
+    } catch {
+      return false
+    }
+  }
+
+  return { state, restrictor, settings, buildState, updateState, applyDisabled, isDisabledForAgent }
 }

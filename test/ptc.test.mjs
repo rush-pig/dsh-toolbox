@@ -243,3 +243,54 @@ test('PTC mode ignores proxy config for open instructions and still hides via la
   assert.doesNotMatch(docs, /toolbox_call/)
   h.unload()
 })
+
+test('unreadable dynamic names do not churn on every catalog render, and a throttled probe discovers them', async () => {
+  const h = createPtcHost({
+    presets: [{ id: 'ptc', root: 'ptc', tools: ['docker_ps'], dynamicTools: ['fixture'] }],
+  })
+  const agent = h.addAgent('a', { presetId: 'ptc' })
+  apply(h.ctx, { enabled: true, rules: [{ match: 'fixture' }] })
+  assert.ok(h.denied(agent).includes('fixture'))
+  let changes = 0
+  const off = h.ctx.on('tools/change', () => { changes += 1 })
+  assert.equal(h.catalogText(agent).includes('fixture'), false)
+  assert.equal(h.catalogText(agent).includes('fixture'), false)
+  assert.equal(changes, 0) // 未读名字被负缓存，不因每步目录渲染反复卸/装 mask
+  h.setAgentTools(agent, ['fixture']) // 不触发 tools/change
+  const realNow = Date.now
+  try {
+    Date.now = () => realNow() + 20_000
+    assert.match(h.catalogText(agent), /fixture/)
+  } finally {
+    Date.now = realNow
+  }
+  assert.ok(h.denied(agent).includes('fixture'))
+  // 正缓存同样需要周期重验：set([]) 撤下工具没有事件，TTL 内的目录仍是旧快照，探测后消失。
+  h.setAgentTools(agent, [])
+  assert.match(h.catalogText(agent), /fixture/)
+  const realNow2 = Date.now
+  try {
+    Date.now = () => realNow2() + 60_000
+    assert.doesNotMatch(h.catalogText(agent), /fixture/)
+  } finally {
+    Date.now = realNow2
+  }
+  assert.ok(h.denied(agent).includes('fixture'))
+  await assert.rejects(h.ownTool(agent, 'toolbox_open').execute({ name: 'fixture' }, { agent }), /Unknown tool/)
+  off()
+  h.unload()
+})
+
+test('explicit toolbox_open reads a newly available dynamic tool without waiting for the probe', async () => {
+  const h = createPtcHost({
+    presets: [{ id: 'ptc', root: 'ptc', tools: ['docker_ps'], dynamicTools: ['fixture'] }],
+  })
+  const agent = h.addAgent('a', { presetId: 'ptc' })
+  apply(h.ctx, { enabled: true, rules: [{ match: 'fixture' }] })
+  h.setAgentTools(agent, ['fixture'])
+  const openTool = h.ownTool(agent, 'toolbox_open')
+  const docs = await openTool.execute({ name: 'fixture' }, { agent })
+  assert.match(docs, /Tool: fixture/)
+  assert.ok(h.programTools(agent).includes('fixture'))
+  h.unload()
+})

@@ -23,10 +23,10 @@
  * breaking registration machinery that answers through the Agent's own layer.
  *
  * Because the restriction happens in the Agent scope, a disabled tool is
- * absent from the Agent's visible tool list — and therefore also absent from
- * the toolbox root's `include` source, so it is not catalogued by the Stow
- * tools prompt section and cannot be opened/called through toolbox_open /
- * toolbox_call.
+ * absent from the Agent's visible tool list. The stow half reads the same
+ * restriction view; it also asks this subsystem's `isDisabledForAgent` so a
+ * cached stow definition stays out of the Stow catalog and cannot be opened or
+ * called through toolbox_open / toolbox_call.
  *
  * RE-ENTRANCY (important)
  * -----------------------

@@ -20,6 +20,8 @@
 
 旧插件的 `enabled` 对应本插件的 `disableEnabled`，不要混用；本插件顶层的 `enabled` 仍是「收起工具」的总开关。旧插件目录与配置可以保留作回滚。
 
+**从旧版升级**：旧版会给 Agent 选一个自定义根来收起工具，而 DSH 的根选择不会被后装的插件撤销（dispose 也不会回退）。升级后仍在运行的旧 Agent 会继续被这个旧根挡住，无法在同一会话内切到 PTC；请重启 Host 或新建会话重建 Agent，仅重载插件不够。新会话直接使用下面的 `tools.restrict` 方案。
+
 ## 面板
 
 打开 **设置 → 工具箱** 或插件详情页。页面只有「基本设置」和「可用工具」：
@@ -94,23 +96,26 @@ keep: ["docker_start"]
 
 | 模式 | 工具声明 | 调用方式 |
 | --- | --- | --- |
-| `lazy` | `toolbox_open` 之后把工具加回本 Agent 的工具列表 | 下一步直接调用原工具 |
-| `proxy` | 始终不变 | 用 `toolbox_call({ tool, arguments })` 间接调用原工具 |
+| `lazy` | `toolbox_open` 返回完整用法并把工具名从 deny 移除 | 下一步重新出现在声明里（原生直接调用；PTC 在 `run_code` SDK 里） |
+| `proxy` | 始终隐藏；`toolbox_call` 调用期间临时解除本插件的 deny（其他限制仍生效） | 用 `toolbox_call({ tool, arguments })` 间接调用原工具（仅原生根） |
 
 `auto` 按每个工具的模型路由能力选择：声明了 `toolUpdate` 选 `lazy`，否则 `proxy`。规则级显式 `mode` 优先于全局；全局显式 `lazy` / `proxy` 时强制生效。`lazy` 在支持 `toolUpdate` 的路由上靠原生 `defer_loading` + tool-addition 保持提示词前缀；强制用在旧路由上会改变前缀、缓存失效。`proxy` 不改工具声明，任意路由都保留前缀。插件行重载或配置修改、会话中途新增 MCP 工具都可能让缓存失效。
 
+收起和禁用都通过 Agent 作用域的 `tools.restrict({ deny })` 生效，工具箱不替换宿主的根注册表。因此同一会话在原生工具模式与 PTC 智能体模式之间切换会立即生效：`tools/change` 后重新识别当前根，控制工具随之增减（PTC 只注册 `toolbox_open`）。被禁用的工具优先于收起，不会进入收起目录，也不能被 `toolbox_open` / `toolbox_call` 取回。
+
 ## PTC 智能体模式
 
-DSH 0.4.1 起 Web 和桌面端默认会话模式是 PTC：模型只直接调用 `run_code`，其他工具由系统提示词里的 TypeScript SDK 声明。PTC 根不能替换，工具箱在 PTC Agent 上改为：
+DSH 0.4.1 起 Web 和桌面端默认会话模式是 PTC：模型只直接调用 `run_code`，其他工具由系统提示词里的 TypeScript SDK 声明。工具箱在 PTC Agent 上：
 
 - **收起**：用 Agent 作用域的 `tools.restrict({ deny })` 把未激活的收起工具从 SDK 和程序绑定里移除。`toolbox_open` 返回完整用法并把这个工具从 `deny` 移除，下一步 SDK 会重新声明它，模型在 `run_code` 里用 `await tools.<name>(...)` 调用。规则里的 `mode` 在 PTC 下统一按 `lazy` 处理（包括显式 `proxy`），不注册 `toolbox_call`。
 - **禁用**：仍走 `tools.restrict({ deny })`；面板读取 PTC 预设的工具时改用注册层（`tools.visible` / `getRegistration`）枚举，兼容 0.4.1 的 `run_code` 单一入口。
-- **刷新**：`tools/change` 和每步目录渲染时都会重新计算，目录段顺序早于 `tools:sdk`；已在注册表中但尚未对当前 Agent 可见的动态工具会提前 deny。
+- **刷新**：`tools/change`（含根切换）、`turn/start`、`step/end` 和每步目录渲染时都会重新计算，目录段顺序早于 `tools:sdk`；已在注册表中但尚未对当前 Agent 可见的动态工具会提前 deny。按 Agent 动态增减的工具集合不发 `tools/change`，读不到定义的名字按约 10 秒节流重试；目录/面板里的隐藏定义快照最多滞后一个探测周期，显式 `toolbox_open`/`toolbox_call` 会立即现场核验当前定义并拒绝已撤下的工具。探测或临时解封会在同一个同步片段内完成，不跨模型步骤；其他同步的 `tools/change` 观察者可能瞬间看到被收起的定义。
 - **边界**：PTC 下打开的收起工具只在当前 Host 进程内保持激活；Host 重启或会话在不同进程恢复后需要重新 `toolbox_open`。Agent 自己层注册的工具无法被 `restrict` 隐藏；预设租赁视图不等于带动态工具的实时 Agent 视图。
-- **模式切换**：不要在同一会话里把已被工具箱接管的原生模式切到 PTC 预设（反之 PTC 切到原生也建议新建会话）；DSH 0.4.1 已移除内置 `cordis` 预设，旧 `disabled.cordis` 名单需要在面板里迁到 `standard`（API 会给出警告）。
+- **同名边界**：Agent 自己层注册的工具即使与继承层某个收起规则同名，也不受 `restrict` 影响；它保持直接可见，不会被当作可收起工具列入 Stow 目录。
+- **模式切换**：同一会话可以在原生与 PTC 预设之间切换，控制工具与工具声明由新根接管（旧版已带自定义根的存量 Agent 除外，见「安装与迁移」）。DSH 0.4.1 已移除内置 `cordis` 预设，旧 `disabled.cordis` 名单需要在面板里迁到 `standard`（API 会给出警告）。
 
 ## 关闭与卸载
 
 - 关闭收起：关掉「启用工具箱」或设 `enabled: false`。已收纳工具恢复直接可见，收起配置保留。
 - 关闭禁用：在 YAML 设 `disableEnabled: false` 并重载；已施加的限制撤销，`disabled` 保留。
-- 卸载插件：路由、监听、控制工具和禁用限制都会回收，被包裹 Agent 恢复全部工具，无需重启会话。
+- 卸载插件：路由、监听、控制工具和收起/禁用限制都会回收，被包裹 Agent 恢复全部工具，无需重启会话。

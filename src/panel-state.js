@@ -10,7 +10,7 @@
  */
 import { sanitizeToolList } from './disable-state.js'
 import { HttpError } from './http.js'
-import { isPtcRecord, ptcAllDefinitions } from './ptc.js'
+import { stowAllDefinitions } from './stow.js'
 import { autoSummary, isHiddenByConfig, isReservedName, MODES, normalizeConfig } from './rules.js'
 import { getAgentRoots } from './runtime.js'
 import { scopeVisibleDefinitions } from './tool-scope.js'
@@ -220,31 +220,19 @@ function listLiveAgents(agents) {
 }
 
 /**
- * Definitions this agent contributes: prefer the unfiltered toolbox root from
- * the shared record (so stowed tools stay visible while enabled), skipping
- * tools hidden by the native allowlist; otherwise the scoped tools service.
+ * Definitions this agent contributes: prefer the stow snapshot from the shared
+ * record (stowed definitions stay visible in the panel while enabled); otherwise
+ * the scoped tools service.
  */
 function definitionsForAgent(tools, roots, agent) {
   let record
   try { record = roots.get(agent) } catch { record = undefined }
-  if (isPtcRecord(record)) {
-    try { if (typeof record.ptc?.refresh === 'function') record.ptc.refresh() } catch { /* use last snapshot */ }
-    return ptcAllDefinitions(record)
-  }
-  if (record !== undefined && record !== null && typeof record.root?.getAllUnfiltered === 'function') {
+  if (record !== undefined && record !== null && record.owner !== null && record.owner !== undefined && record.bypass !== true) {
     try {
-      const all = readList(record.root.getAllUnfiltered(agent))
-      const presetHidden = record.presetHidden
-      return all.filter((definition) => {
-        try {
-          const name = definition?.name
-          if (typeof name !== 'string' || name.length === 0) return false
-          if (presetHidden !== null && presetHidden !== undefined
-            && typeof presetHidden.has === 'function' && presetHidden.has(name) === true) return false
-          return true
-        } catch { return false }
-      })
-    } catch { /* root read failed: try the scoped tools service next */ }
+      if (typeof record.stow?.refresh === 'function') record.stow.refresh()
+    } catch { /* use the last snapshot */ }
+    const all = stowAllDefinitions(record)
+    if (all.length > 0) return all
   }
   try {
     if (tools === null || tools === undefined || typeof tools.getAll !== 'function') return []

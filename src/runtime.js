@@ -1,15 +1,14 @@
 /**
- * ToolboxRuntime：为每个 Agent 安装过滤根（原生）或收起限制（PTC）并管理生命周期。
- *
- * 关键约定（见 DESIGN.md）：setRoot 的 disposer 不会回退原根，根一旦选中就必须
- * 保留到 Agent 销毁。因此根、active、presetHidden、控制工具 disposer 都存在
- * 全局共享 WeakMap（按 Agent 键）的 record 里，跨插件重载复用；卸载时只让根
- * “透传”，绝不调用 setRoot 的 disposer。绑定/接管逻辑在 bind.js，open/call/
- * 模式判定在 proxy.js，这里保留薄委托与目录生成。
+ * ToolboxRuntime：为每个 Agent 安装收起限制（原生与 PTC 共用 tools.restrict）
+ * 并管理生命周期。工具箱不替换宿主的根注册表，因此同一会话在原生与 PTC 预设
+ * 之间切换时，根由 DSH 自己更换，工具箱只需在 tools/change 后重新识别当前呈现、
+ * 重注册控制工具并刷新限制。record 存在全局共享 WeakMap（按 Agent 键）里，
+ * 跨插件重载复用。绑定/接管逻辑在 bind.js，open/call/模式判定在 proxy.js，
+ * 这里保留分层委托与目录生成。
  */
-import { attachControls, describe, disposeAll as releaseRuntime, forgetAgent as forgetRuntime, installAgent as installRuntime, restoreActive as restoreRuntimeActive } from './bind.js'
+import { attachControls, describe, disposeAll as releaseRuntime, forgetAgent as forgetRuntime, installAgent as installRuntime, refreshRecord, restoreActive as restoreRuntimeActive } from './bind.js'
 import { buildCatalogText } from './catalog.js'
-import { isPtcRecord, ptcHiddenDefinitions } from './ptc.js'
+import { isPtcRecord, stowHiddenDefinitions } from './stow.js'
 import { callProxied, modeFor, openStowed, routeOf, supportsToolUpdate } from './proxy.js'
 import { isReservedName, matchesPattern, resolveRule, summaryFor } from './rules.js'
 
@@ -49,7 +48,7 @@ export class ToolboxRuntime {
     /** 由 attachControlTools() 注入的两个控制工具定义，安装/接管时注册到 Agent 自己的层。 */
     this.controlTools = undefined
     this.disposed = false
-    /** >0 while a PTC restriction refresh is running; ignores our own tools/change echo. */
+    /** >0 while a stow restriction refresh is running; ignores our own tools/change echo. */
     this.refreshing = 0
   }
 
@@ -100,36 +99,45 @@ export class ToolboxRuntime {
     restoreRuntimeActive(this, agent, active)
   }
 
-  /** 为一个 Agent 安装或接管过滤根；成功后返回 record，失败仅警告并返回 undefined。 */
+  /** 为一个 Agent 安装或接管收起限制；成功后返回 record，失败仅警告并返回 undefined。 */
   installAgent(agent) {
     return installRuntime(this, agent)
   }
 
-  /** Agent 已销毁：移除本 runtime 的 controller 与 store 项并释放控制工具；不 dispose 根。 */
+  /** Agent 已销毁：移除本 runtime 的 controller 与 store 项，释放控制工具并撤销收起限制。 */
   forgetAgent(agent) {
     forgetRuntime(this, agent)
   }
 
-  /** 插件卸载/禁用：释放控制工具、放弃所有权并让根透传；保留根、store、active 与 presetHidden。 */
+  /** 插件卸载/禁用：释放控制工具、撤销收起限制并放弃所有权；保留 store 与 active。 */
   disposeAll() {
     releaseRuntime(this)
   }
 
-  /** True while a PTC refresh mutation is in flight (the `tools/change` guard). */
+  /** True while a stow refresh mutation is in flight (the `tools/change` guard). */
   isRefreshing() {
     return (this.refreshing ?? 0) > 0
   }
 
-  /** Recompute every live PTC record (called after `tools/change`). */
+  /** Re-detect the root presentation and recompute every live record (called after `tools/change`). */
   refreshAll() {
     if (this.disposed || this.isRefreshing()) return
+    this.refreshing = (this.refreshing ?? 0) + 1
     try {
       for (const record of [...this.live]) {
-        if (record.owner !== this || !isPtcRecord(record)) continue
-        if (typeof record.ptc?.refresh === 'function') record.ptc.refresh()
+        if (record.owner !== this) continue
+        // Another plugin's restriction may have just made a previously
+        // unreadable stowed tool visible (or a preset replaced it). Retry only
+        // those unread names; the positive definition cache is revalidated by
+        // the throttled probe, explicit open/call, or a preset change, so an
+        // unrelated tools/change does not thaw every stowed tool.
+        if (record.stow?.unreadable instanceof Set && record.stow.unreadable.size > 0) record.stow.unreadable = new Set()
+        refreshRecord(this, record)
       }
     } catch (error) {
-      this.report(`cannot refresh the PTC stow restrictions (${describe(error)})`)
+      this.report(`cannot refresh the stow restrictions (${describe(error)})`)
+    } finally {
+      this.refreshing = Math.max(0, (this.refreshing ?? 1) - 1)
     }
   }
 
@@ -143,6 +151,24 @@ export class ToolboxRuntime {
     return routeOf(this, agent)
   }
 
+  /** Light refresh of one Agent (no definition-cache invalidation). */
+  refreshAgent(agent) {
+    if (this.disposed) return
+    try {
+      const record = this.controllers.get(agent)
+      if (record === undefined || record.owner !== this || record.bypass === true) return
+      if (this.isRefreshing()) return
+      this.refreshing = (this.refreshing ?? 0) + 1
+      try {
+        refreshRecord(this, record)
+      } finally {
+        this.refreshing = Math.max(0, (this.refreshing ?? 1) - 1)
+      }
+    } catch (error) {
+      this.report(`cannot refresh the stow restriction for an Agent (${describe(error)})`)
+    }
+  }
+
   /** 当前路由是否支持 toolUpdate（结果按 record.cache 缓存为 Promise）。 */
   async supportsToolUpdate(agent) {
     return supportsToolUpdate(this, agent)
@@ -151,6 +177,15 @@ export class ToolboxRuntime {
   /** 最终生效的模式：rule.mode ?? config.mode；auto 按路由能力选 lazy，否则 proxy。 */
   async modeFor(agent, rule) {
     return modeFor(this, agent, rule)
+  }
+
+  /** 该 Agent 是否被禁用子系统隐藏（禁用优先于收起）。 */
+  isExternallyHidden(agent, name) {
+    try {
+      return typeof this.isDisabledForAgent === 'function' && this.isDisabledForAgent(agent, name) === true
+    } catch {
+      return false
+    }
   }
 
   /** 取得本 runtime 当前拥有且未透传的 record；否则返回 undefined。 */
@@ -186,29 +221,30 @@ export class ToolboxRuntime {
     } catch { return undefined }
   }
 
-  /** 目录文本：列出全部被规则收起的工具（含已激活项），跳过原生 allow 排除集，按名稳定排序。 */
+  /** 目录文本：列出全部被规则收起的工具（含已激活项），按名稳定排序。 */
   catalogFor(context) {
     try {
       const agent = this.agentForContext(context)
       if (agent === undefined) return ''
       const record = this.controllerFor(agent)
       if (record === undefined) return ''
-      const ptc = isPtcRecord(record)
-      let all
-      if (ptc) {
-        // Rendered during systemPrompt.assemble before the PTC SDK section
-        // (orders 3100 < 5000); refreshing here keeps the step's SDK in sync
-        // even when a provider updated its per-agent set without tools/change.
-        if (typeof record.ptc?.refresh === 'function') record.ptc.refresh()
-        all = ptcHiddenDefinitions(this, record)
-      } else {
-        all = record.root.getAllUnfiltered(agent)
+      // Rendered during systemPrompt.assemble before the PTC SDK section
+      // (orders 3100 < 5000); refreshing here keeps the step's SDK in sync
+      // even when a provider updated its per-agent set without tools/change.
+      this.refreshing = (this.refreshing ?? 0) + 1
+      try {
+        refreshRecord(this, record)
+      } finally {
+        this.refreshing = Math.max(0, (this.refreshing ?? 1) - 1)
       }
+      if (record.stowSuspended === true) return ''
+      const ptc = isPtcRecord(record)
+      const all = stowHiddenDefinitions(this, record)
       const entries = []
       for (const definition of Array.isArray(all) ? all : []) {
         const name = definition?.name
         if (typeof name !== 'string' || !this.isHidden(name)) continue
-        if (record.presetHidden?.has(name) === true) continue
+        if (this.isExternallyHidden(agent, name)) continue
         const rule = resolveRule(this.config?.rules, name)
         entries.push({ name, summary: summaryFor(definition, rule) })
       }

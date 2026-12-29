@@ -220,6 +220,35 @@ export function createDisableHost(options = {}) {
     },
   })
 
+  function applyAgentRestriction(agent, filter, injection) {
+    const via = injection === undefined ? 'direct' : 'inject'
+    if (via === 'inject') restrictAttempts.push({ agent, deny: Array.isArray(filter?.deny) ? [...filter.deny] : filter?.deny })
+    const error = restrictionError(agent, filter)
+    if (error !== undefined) throw new Error(error)
+    const info = meta.get(agent)
+    const restriction = {
+      ...(filter.allow !== undefined ? { allow: new Set(filter.allow) } : {}),
+      ...(filter.deny !== undefined ? { deny: new Set(filter.deny) } : {}),
+      via,
+    }
+    info.restrictions.push(restriction)
+    if (injection !== undefined) injection.restrictions.push(restriction)
+    if (via === 'inject') restrictCalls.push({ agent, deny: [...(filter.deny ?? [])] })
+    emit('tools/change')
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      const index = info.restrictions.indexOf(restriction)
+      if (index !== -1) info.restrictions.splice(index, 1)
+      if (injection !== undefined) {
+        const nested = injection.restrictions.indexOf(restriction)
+        if (nested !== -1) injection.restrictions.splice(nested, 1)
+      }
+      emit('tools/change')
+    }
+  }
+
   function addAgent(id, { presetId = 'standard' } = {}) {
     if (!presetTools.has(presetId)) throw new Error(`unknown preset in fake host: ${presetId}`)
     const info = { presetId, own: [], restrictions: [], injections: new Set() }
@@ -234,8 +263,12 @@ export function createDisableHost(options = {}) {
     agent.ctx.tools = {
       setRoot: toolsView.setRoot,
       register: toolsView.register,
+      restrict: (filter) => applyAgentRestriction(agent, filter),
       getAll: (scope) => toolsView.getAllScoped(scope),
       get: (name, scope) => toolsView.get(name, scope),
+      getRegistration: (name, scope) => toolsService.getRegistration(name, scope ?? agent),
+      visible: (scope) => toolsService.visible(scope ?? agent),
+      names: (scope) => toolsService.names(scope ?? agent),
     }
     agent.ctx.inject = (names, callback) => {
       const injection = { restrictions: [], disposed: false }
@@ -243,22 +276,7 @@ export function createDisableHost(options = {}) {
       const tctx = {
         tools: {
           restrict(filter) {
-            restrictAttempts.push({ agent, deny: Array.isArray(filter?.deny) ? [...filter.deny] : filter?.deny })
-            const error = restrictionError(agent, filter)
-            if (error !== undefined) throw new Error(error)
-            const restriction = {
-              ...(filter.allow !== undefined ? { allow: new Set(filter.allow) } : {}),
-              ...(filter.deny !== undefined ? { deny: new Set(filter.deny) } : {}),
-            }
-            info.restrictions.push(restriction)
-            injection.restrictions.push(restriction)
-            restrictCalls.push({ agent, deny: [...(filter.deny ?? [])] })
-            emit('tools/change')
-            return () => {
-              const index = info.restrictions.indexOf(restriction)
-              if (index !== -1) info.restrictions.splice(index, 1)
-              emit('tools/change')
-            }
+            return applyAgentRestriction(agent, filter, injection)
           },
           getAll: (scope) => toolsView.getAllScoped(scope),
           get: (name, scope) => toolsView.get(name, scope),
@@ -352,6 +370,41 @@ export function createDisableHost(options = {}) {
       const state = states.get(scope)
       if (state?.root) return state.root.get(name, scope)
       return effectiveMap(scope).get(name)
+    },
+    visible(scope) {
+      if (scope === undefined) return new Map(globalTools.map((definition) => [definition.name, definition]))
+      if (typeof scope === 'string') {
+        if (!scope.startsWith('preset:')) return new Map()
+        return new Map(inheritedFor(scope.slice('preset:'.length)).map((definition) => [definition.name, definition]))
+      }
+      return effectiveMap(scope)
+    },
+    names(scope) {
+      if (scope === undefined) {
+        const restrictable = new Set(globalTools.map((definition) => definition.name))
+        return { restrictable, known: new Set(restrictable) }
+      }
+      if (typeof scope === 'string') {
+        const restrictable = new Set(globalTools.map((definition) => definition.name))
+        if (scope.startsWith('preset:')) {
+          for (const definition of inheritedFor(scope.slice('preset:'.length))) restrictable.add(definition.name)
+        }
+        return { restrictable, known: new Set(restrictable) }
+      }
+      const info = meta.get(scope)
+      const restrictable = new Set(inheritedFor(info.presetId).map((definition) => definition.name))
+      const known = new Set([...restrictable, ...info.own.map((definition) => definition.name)])
+      return { restrictable, known }
+    },
+    getRegistration(name, scope) {
+      if (scope === undefined || typeof scope === 'string') {
+        return toolsService.getAll(scope).find((definition) => definition.name === name)
+      }
+      const info = meta.get(scope)
+      const own = info.own.find((definition) => definition.name === name)
+      if (own !== undefined) return own
+      if (!admits(info, name)) return undefined
+      return inheritedFor(info.presetId).find((definition) => definition.name === name)
     },
     async execute() {
       throw new Error('not used in the disable/toolbox host tests')
@@ -494,14 +547,27 @@ export function createDisableHost(options = {}) {
       editorError = error
     },
     get globalRegisterCalls() { return globalRegisterCalls },
-    /** Union of names denied by the Agent's currently active restrictions. */
+    /** Union of names denied by the disable subsystem's injected restrictions. */
     denied(agent) {
+      const info = meta.get(agent)
+      const out = new Set()
+      for (const restriction of info?.restrictions ?? []) {
+        if (restriction.via !== 'inject') continue
+        for (const name of restriction.deny ?? []) out.add(name)
+      }
+      return [...out].sort()
+    },
+    /** Union of names denied by every active restriction (disable + stow). */
+    allDenied(agent) {
       const info = meta.get(agent)
       const out = new Set()
       for (const restriction of info?.restrictions ?? []) {
         for (const name of restriction.deny ?? []) out.add(name)
       }
       return [...out].sort()
+    },
+    restrictionCount(agent) {
+      return meta.get(agent)?.restrictions.length ?? 0
     },
     /** Names the Agent sees in its inherited layer after restrictions (no own layer, no stow filtering). */
     inheritedVisible(agent) {

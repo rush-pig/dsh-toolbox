@@ -283,27 +283,35 @@ test('buildPanelState still lists the catalog when disabled or rules are empty',
   assert.deepEqual(hidden.warnings, [])
 })
 
-test('buildPanelState prefers the unfiltered root record and drops presetHidden tools', () => {
+test('buildPanelState prefers the stow snapshot record and falls back when its refresh fails', () => {
   const a1 = { id: 'a1' }
   const a2 = { id: 'a2' }
   const roots = getAgentRoots()
+  const hidden = tool('hidden_tool', 'Hidden tool.')
+  const shown = tool('visible_tool', 'Visible.')
   roots.set(a1, {
-    root: {
-      getAllUnfiltered(scope) {
-        assert.equal(scope, a1)
-        return [
-          tool('hidden_tool', 'Hidden tool.'),
-          tool('visible_tool', 'Visible.'),
-          tool('preset_hidden', 'Nope.'),
-          tool('toolbox_call', 'Reserved.'),
-        ]
-      },
+    owner: { tag: 'live' },
+    bypass: false,
+    stow: {
+      refresh() {},
+      definitions: new Map([
+        ['hidden_tool', hidden],
+        ['visible_tool', shown],
+        ['toolbox_call', tool('toolbox_call', 'Reserved.')],
+      ]),
+      hideable: new Set(['hidden_tool', 'visible_tool']),
+      denied: new Set(),
     },
-    presetHidden: new Set(['preset_hidden']),
   })
   roots.set(a2, {
-    root: { getAllUnfiltered() { throw new Error('root boom') } },
-    presetHidden: new Set(),
+    owner: { tag: 'live' },
+    bypass: false,
+    stow: {
+      refresh() { throw new Error('refresh boom') },
+      definitions: new Map(),
+      hideable: new Set(),
+      denied: new Set(),
+    },
   })
   const scopedCalls = []
   const tools = {
@@ -311,7 +319,7 @@ test('buildPanelState prefers the unfiltered root record and drops presetHidden 
       if (agent === undefined) throw new Error('unscoped fallback must not be used')
       scopedCalls.push(agent)
       if (agent === a2) return [tool('from_tools', 'Scoped fallback.')]
-      throw new Error('tools.getAll(agent) must not be called when the root works')
+      throw new Error('tools.getAll(agent) must not be called when the snapshot works')
     },
   }
   const ctx = { get: (name) => (name === 'agents' ? { list: () => [a1, a2] } : name === 'tools' ? tools : undefined) }
@@ -319,10 +327,38 @@ test('buildPanelState prefers the unfiltered root record and drops presetHidden 
     const state = buildPanelState(ctx, { enabled: true, mode: 'auto', rules: [{ match: 'hidden_*' }], keep: [] })
     assert.deepEqual(state.catalog.map((entry) => entry.name), ['from_tools', 'hidden_tool', 'visible_tool'])
     assert.equal(state.matchedCount, 1)
-    assert.deepEqual(scopedCalls, [a2]) // a1 used its root; a2's throwing root fell back to scoped tools.
+    assert.deepEqual(scopedCalls, [a2]) // a1 used its snapshot; a2's failing refresh fell back to scoped tools.
   } finally {
     roots.delete(a1)
     roots.delete(a2)
+  }
+})
+
+test('buildPanelState ignores a detached record snapshot and reads the live scoped view', () => {
+  const a = { id: 'gone' }
+  const roots = getAgentRoots()
+  roots.set(a, {
+    owner: null,
+    bypass: true,
+    stow: {
+      refresh() {},
+      definitions: new Map([['stale_tool', tool('stale_tool', 'Stale.')]]),
+      hideable: new Set(['stale_tool']),
+      denied: new Set(),
+    },
+  })
+  const tools = {
+    getAll(scope) {
+      assert.equal(scope, a)
+      return [tool('live_tool', 'Live.')]
+    },
+  }
+  const ctx = { get: (name) => (name === 'agents' ? { list: () => [a] } : name === 'tools' ? tools : undefined) }
+  try {
+    const state = buildPanelState(ctx, { enabled: true, mode: 'auto', rules: [], keep: [] })
+    assert.deepEqual(state.catalog.map((entry) => entry.name), ['live_tool'])
+  } finally {
+    roots.delete(a)
   }
 })
 
@@ -658,7 +694,16 @@ function createHost({ tools = [], configEditor, webServer, logger } = {}) {
   const effects = []
   const registered = [...tools]
   const agentsList = []
+  const restrictions = new WeakMap()
   let globalRegisterCalls = 0
+  let activeInjection = null
+  const restrictionsOf = (agent) => restrictions.get(agent) ?? []
+  const admits = (agent, name) => restrictionsOf(agent).every((r) => (r.allow === undefined || r.allow.has(name)) && (r.deny === undefined || !r.deny.has(name)))
+  const visibleFor = (agent) => [
+    ...registered.filter((t) => admits(agent, t.name)),
+    ...(agent.ownTools ?? []),
+    ...agent.registeredToolDefs,
+  ]
 
   const webServerService = webServer ?? {
     register(route) {
@@ -676,7 +721,27 @@ function createHost({ tools = [], configEditor, webServer, logger } = {}) {
     },
     getAll(agent) {
       if (agent === undefined) return [...registered]
-      return [...registered, ...(agent.ownTools ?? []), ...agent.registeredToolDefs]
+      return visibleFor(agent)
+    },
+    get(name, agent) {
+      if (agent === undefined) return registered.find((definition) => definition.name === name)
+      return visibleFor(agent).find((definition) => definition.name === name)
+    },
+    visible(scope) {
+      if (scope === undefined) return new Map(registered.map((definition) => [definition.name, definition]))
+      return new Map(visibleFor(scope).map((definition) => [definition.name, definition]))
+    },
+    names(scope) {
+      const restrictable = new Set(registered.map((definition) => definition.name))
+      const extra = scope === undefined ? [] : [...(scope.ownTools ?? []), ...scope.registeredToolDefs].map((definition) => definition.name)
+      return { restrictable, known: new Set([...restrictable, ...extra]) }
+    },
+    getRegistration(name, scope) {
+      if (scope === undefined) return registered.find((definition) => definition.name === name)
+      const own = [...(scope.ownTools ?? []), ...scope.registeredToolDefs].find((definition) => definition.name === name)
+      if (own !== undefined) return own
+      if (!admits(scope, name)) return undefined
+      return registered.find((definition) => definition.name === name)
     },
   }
   const agentsService = { list: () => [...agentsList], get: (id) => agentsList.find((agent) => agent.id === id) }
@@ -726,7 +791,27 @@ function createHost({ tools = [], configEditor, webServer, logger } = {}) {
       roots: [],
       registeredToolDefs: [],
     }
-    const visible = () => [...registered, ...ownTools, ...agent.registeredToolDefs]
+    restrictions.set(agent, [])
+    const applyRestriction = (filter) => {
+      if (filter === null || typeof filter !== 'object') throw new Error('tools.restrict() expects a filter object')
+      if (filter.allow === undefined && filter.deny === undefined) throw new Error('tools.restrict({}) is a no-op')
+      if ([...(filter.allow ?? []), ...(filter.deny ?? [])].includes('run_code')) throw new Error('tools.restrict() cannot name "run_code"')
+      const compiled = {
+        ...(filter.allow !== undefined ? { allow: new Set(filter.allow) } : {}),
+        ...(filter.deny !== undefined ? { deny: new Set(filter.deny) } : {}),
+      }
+      restrictions.get(agent).push(compiled)
+      let disposed = false
+      const dispose = () => {
+        if (disposed) return
+        disposed = true
+        const index = restrictions.get(agent).indexOf(compiled)
+        if (index !== -1) restrictions.get(agent).splice(index, 1)
+      }
+      if (activeInjection !== null && activeInjection.agent === agent) activeInjection.disposers.push(dispose)
+      return dispose
+    }
+    const visible = () => visibleFor(agent)
     agent.ctx.tools = {
       setRoot(root) {
         agent.roots.push(root)
@@ -746,8 +831,27 @@ function createHost({ tools = [], configEditor, webServer, logger } = {}) {
           if (index !== -1) agent.registeredToolDefs.splice(index, 1)
         }
       },
-      getAll: () => visible(),
-      get: (name) => visible().find((definition) => definition.name === name),
+      restrict: (filter) => applyRestriction(filter),
+      getAll: (scope) => toolsService.getAll(scope ?? agent),
+      get: (name, scope) => toolsService.get(name, scope ?? agent),
+      getRegistration: (name, scope) => toolsService.getRegistration(name, scope ?? agent),
+      visible: (scope) => toolsService.visible(scope ?? agent),
+      names: (scope) => toolsService.names(scope ?? agent),
+    }
+    agent.ctx.inject = (_names, run) => {
+      const injection = { agent, disposers: [] }
+      const previous = activeInjection
+      activeInjection = injection
+      try {
+        run(agent.ctx)
+      } finally {
+        activeInjection = previous
+      }
+      return {
+        dispose() {
+          for (const dispose of injection.disposers.splice(0)) { try { dispose() } catch { /* ignore */ } }
+        },
+      }
     }
     agentsList.push(agent)
     return agent
@@ -761,6 +865,12 @@ function createHost({ tools = [], configEditor, webServer, logger } = {}) {
   return {
     ctx, routes, warnings, sections, listeners, effects, registered, agentsList, toolsService, services, addAgent, unload,
     get globalRegisterCalls() { return globalRegisterCalls },
+    restrictionCount(agent) { return restrictionsOf(agent).length },
+    denied(agent) {
+      const out = new Set()
+      for (const restriction of restrictionsOf(agent)) for (const name of restriction.deny ?? []) out.add(name)
+      return [...out].sort()
+    },
   }
 }
 
@@ -927,9 +1037,10 @@ test('enabled config with rules keeps existing behavior; unload removes route, s
   assert.equal(host.sections[0].order, 3100)
   assert.equal(host.sections[0].interpolate, false)
   // 2 stow listeners + 3 from the disable-by-preset half (agent/created, agent/disposed, tools/change)
-  assert.deepEqual([...host.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'tools/change'])
-  assert.equal(host.effects.length, 10) // route + 4 disable effects + section + 3 stow listeners + release
-  assert.equal(agent.roots.length, 1)
+  assert.deepEqual([...host.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change'])
+  assert.equal(host.effects.length, 11) // route + 4 disable effects + section + 4 stow listeners + release
+  assert.equal(host.restrictionCount(agent), 1)
+  assert.deepEqual(host.denied(agent), ['docker_ps'])
   assert.deepEqual(agent.registeredToolDefs.map((definition) => definition.name).sort(), ['toolbox_call', 'toolbox_open'])
   assert.equal(host.globalRegisterCalls, 0)
   // Control tools exist only on the wrapped agent's own layer, never the global registry.
@@ -940,6 +1051,7 @@ test('enabled config with rules keeps existing behavior; unload removes route, s
   assert.equal(host.sections.length, 0)
   for (const set of host.listeners.values()) assert.equal(set.size, 0)
   assert.deepEqual(agent.registeredToolDefs, [])
+  assert.equal(host.restrictionCount(agent), 0)
   assert.equal(host.effects.length, 0)
 })
 
@@ -953,8 +1065,8 @@ test('a throwing webServer.register only warns; mount and the toolbox still work
   assert.equal(host.routes.length, 0)
   assert.ok(host.warnings.some((line) => /^toolbox: registering \/toolbox-api failed \(duplicate prefix\)/.test(line)))
   assert.equal(host.sections.length, 1)
-  assert.equal(host.listeners.size, 3) // 2 stow + agent/created, agent/disposed, tools/change from the disable half
-  assert.equal(host.effects.length, 10)
+  assert.equal(host.listeners.size, 4) // stow (created/disposed/tools+session) + disable half
+  assert.equal(host.effects.length, 11)
   assert.doesNotThrow(() => host.unload())
 })
 

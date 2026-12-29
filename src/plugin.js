@@ -137,9 +137,10 @@ export function apply(ctx, config = {}) {
   if (!normalized.enabled || normalized.rules.length === 0) return
 
   const runtime = createRuntime({ ctx, config: normalized, warn })
+  runtime.isDisabledForAgent = disable.isDisabledForAgent
   const controlTools = createToolboxTools(runtime)
   // 控制工具不全局注册：只有成功包裹的 Agent 才在自己的 tools 层注册它们。
-  // PTC Agent 只注册 toolbox_open（PTC 没有 proxy 模式），setRoot 失败的 Agent 不注册。
+  // PTC 根下只注册 toolbox_open；根类型在 tools/change 后重新识别。
   runtime.attachControlTools(controlTools)
 
   let order = FALLBACK_ORDER
@@ -171,24 +172,39 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => ctx.on('agent/disposed', (payload) => {
     try {
       runtime.forgetAgent(payload?.agent)
-    } catch { /* Agent 自身的清理会移除作用域根；这里只做记录清理 */ }
+    } catch { /* Agent 自身的清理会释放作用域资源；这里清理记录与控制工具 */ }
   }), 'toolbox: forget a disposed agent')
 
   // tools/change 带着 restriction 的增删回显；runtime.refreshAll 自己防重入。
-  // 按 Agent 动态增减的工具（AgentToolRegistry.set）不触发该事件，PTC 目录在
-  // catalogFor 渲染时还会再刷新一次，赶在 tools:sdk 之前。
+  // 根切换（原生 <-> PTC）也会触发它，刷新时重新识别根类型并重注册控制工具。
+  // 按 Agent 动态增减的工具（AgentToolRegistry.set）不触发该事件，目录在
+  // catalogFor 渲染时还会再刷新一次，赶在 PTC 的 tools:sdk 之前。
   ctx.effect(() => ctx.on('tools/change', () => {
     try {
       runtime.refreshAll()
     } catch (error) {
       warn(`tools/change could not be handled (${describe(error)})`)
     }
-  }), 'toolbox: refresh PTC stow restrictions when tools change')
+  }), 'toolbox: refresh stow restrictions when tools change')
 
-  // 卸载/禁用：只让根透传并放弃所有权，根留在共享 store 中供重载复用。
+  // 原生 Agent 的 per-Agent 动态工具（AgentToolRegistry.set）不触发
+  // tools/change。抓住 turn/start 与 step/end，在下一步 ToolStep.capture
+  // 之前做一次轻量刷新，避免当前步骤的工具声明与 deny 不一致。
+  ctx.effect(() => ctx.on('session/event', (session, event) => {
+    try {
+      const type = event?.type
+      if (type !== 'turn/start' && type !== 'step/end') return
+      const agent = runtime.agentForContext({ session })
+      if (agent !== undefined) runtime.refreshAgent(agent)
+    } catch (error) {
+      warn(`session/event could not be handled (${describe(error)})`)
+    }
+  }), 'toolbox: refresh the stow restriction before the next tool step')
+
+  // 卸载/禁用：释放控制工具并撤销收起限制，record 留在共享 store 中供重载复用。
   ctx.effect(() => () => {
     try { runtime.disposeAll() } catch { /* 清理路径绝不抛错 */ }
-  }, 'toolbox: release every wrapped root on unload')
+  }, 'toolbox: release every wrapped agent on unload')
 
   // 预热：插件加载前已存在的 Agent 也要安装（agent/created 只覆盖之后创建的）。
   let existing = []
