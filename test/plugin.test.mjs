@@ -209,8 +209,8 @@ test('registers one prompt section and two listeners, and wraps existing agents 
   assert.equal(w.sections[0].interpolate, false)
   assert.equal(typeof w.sections[0].text, 'function')
   // 2 stow listeners + 3 from the disable-by-preset half (agent/created, agent/disposed, tools/change)
-  assert.deepEqual([...w.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change'])
-  assert.equal(w.effects.length, 11) // route + 4 disable effects + section + 4 stow listeners + release
+  assert.deepEqual([...w.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'system-prompt/assemble', 'tools/change'])
+  assert.equal(w.effects.length, 12) // route + 4 disable effects + section + SDK filter + 4 stow listeners + release
   assert.equal(w.routes.length, 1)
   assert.equal(w.routes[0].path, '/toolbox-api')
   assert.equal(w.restrictionCount(existing), 1)
@@ -383,7 +383,8 @@ test('PTC agents get only toolbox_open, and switching the root in one session up
   assert.equal(w.registerCalls.filter((c) => c.agent === a).length, 3)
   assert.ok(w.programTools(a).includes('toolbox_open'))
   assert.ok(!w.programTools(a).includes('toolbox_call'))
-  assert.ok(!w.programTools(a).includes('docker_ps'))
+  assert.ok(w.programTools(a).includes('docker_ps')) // PTC 收起只过滤 SDK 声明，绑定仍在
+  assert.equal(w.restrictionCount(a), 0) // 原生 stow 限制已撤销
   assert.ok(w.programTools(a).includes('read_file'))
   // 新创建的 PTC Agent 也只注册 toolbox_open
   const ptc = w.addAgent('ptc', { presentation: 'ptc' })
@@ -391,6 +392,8 @@ test('PTC agents get only toolbox_open, and switching the root in one session up
   assert.deepEqual(w.layerNames(ptc), ['toolbox_open'])
   assert.equal(w.registerCalls.filter((c) => c.agent === ptc).length, 1)
   assert.deepEqual(w.visible(ptc), ['run_code'])
+  assert.equal(w.restrictionCount(ptc), 0)
+  assert.ok(w.programTools(ptc).includes('docker_ps'))
   // 切回原生：两个控制工具重新注册，原生隐藏恢复
   w.setPresentation(a, 'native')
   assert.deepEqual(w.layerNames(a).sort(), ['toolbox_call', 'toolbox_open'])

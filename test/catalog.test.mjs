@@ -68,6 +68,34 @@ test('buildCatalogText：目录只含摘要，并明确说明先 toolbox_open、
   assert.equal(other.replace('- `alpha`: Alpha summary', '').trim(), text.split('\n').slice(0, 5).join('\n').trim())
 })
 
+test('buildCatalogText：PTC 目录说明声明已从 SDK 省略，绑定仍可调用，用法由 toolbox_open 注入', () => {
+  const text = buildCatalogText([{ name: 'docker_info', summary: 'Docker 容器信息' }], { programmatic: true })
+  assert.ok(text.includes('their TypeScript declarations are omitted from the SDK as well'))
+  assert.ok(text.includes('Their program bindings remain available inside `run_code`.'))
+  assert.ok(text.includes('call `inspect(await tools.toolbox_open({ name: "<tool>" }))` inside a `run_code` program'))
+  assert.ok(text.includes('then, in a later `run_code` step, call the tool as `inspect(await tools.<name>({...}))` with arguments matching the schema returned by `toolbox_open`.'))
+  assert.ok(text.includes('If the binding is missing or the tool changed, call `toolbox_open` again.'))
+  assert.equal(/next step/i.test(text), false)
+  assert.equal(/toolbox_call/.test(text), false)
+})
+
+test('renderToolDocs：PTC 模式说明声明已从 SDK 省略，并直接给出 tools.<name> 调用方式', () => {
+  const docs = renderToolDocs({
+    name: 'docker_info',
+    summary: 'Docker 容器信息',
+    description: 'Inspect a Docker container.',
+    parameters: { type: 'object', properties: {} },
+    mode: 'lazy',
+    programmatic: true,
+  })
+  assert.match(docs, /TypeScript declaration is omitted from the SDK to save context/)
+  assert.ok(docs.includes('In a later `run_code` step, call it as `inspect(await tools.docker_info({...}))` with arguments matching the schema above.'))
+  assert.ok(docs.includes('call `inspect(await tools.toolbox_open({ name: "docker_info" }))` again for the current schema.'))
+  assert.equal(/next step/i.test(docs), false)
+  assert.equal(/already active/i.test(docs), false)
+  assert.ok(docs.includes('program binding validates this projected schema'))
+})
+
 test('renderToolDocs：包含全部章节、完整描述与完整 Schema（2 空格缩进）', () => {
   const parameters = {
     type: 'object',

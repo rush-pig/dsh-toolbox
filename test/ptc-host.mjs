@@ -6,7 +6,8 @@
  * restrictions (`tools.restrict` with sync disposers and tools/change), the
  * `visible` / `names` / `getRegistration` scope readers, native vs PTC roots
  * (`getAll(agent)` is `[run_code]` under a PTC root), systemPrompt section
- * rendering, agentPresets leases, and the plugin lifecycle (effects/on).
+ * rendering plus the `system-prompt/assemble` waterfall, agentPresets leases,
+ * and the plugin lifecycle (effects/on).
  */
 export const TOOL = (name, description = `${name} tool`) => ({ name, description, parameters: { type: 'object', properties: {} } })
 
@@ -42,6 +43,7 @@ export function createPtcHost(options = {}) {
   const restrictCalls = []
   const leases = []
   let globalRegisterCalls = 0
+  let sdkOverride
 
   function emit(event, payload) {
     for (const handler of [...(listeners.get(event) ?? [])]) handler(payload)
@@ -51,6 +53,59 @@ export function createPtcHost(options = {}) {
     listeners.set(event, set)
     set.add(handler)
     return () => set.delete(handler)
+  }
+
+  const SDK_PREAMBLE = [
+    '```ts',
+    'type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }',
+    '',
+    'declare function inspect(...values: unknown[]): void;',
+    '```',
+  ].join('\n')
+
+  function sdkBlock(definition) {
+    const name = definition.name
+    const access = /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name) ? `tools.${name}` : `tools[${JSON.stringify(name)}]`
+    const description = typeof definition.description === 'string' ? definition.description : ''
+    const signature = `\`\`\`ts\n${access}: (args: ${JSON.stringify(definition.parameters ?? {})}) => Promise<unknown>\n\`\`\``
+    const heading = `Available \`run_code\` tool \`${String(name).replaceAll('`', '\\`')}\`:`
+    return description.length > 0 ? `${heading}\n\n${description}\n${signature}` : `${heading}\n${signature}`
+  }
+
+  /** Core-rendered tools:sdk text before any system-prompt/assemble hook runs. */
+  function rawSdkText(agent) {
+    if (presetById.get(meta.get(agent).presetId)?.root !== 'ptc') return undefined
+    const blocks = [...effectiveMap(agent).values()]
+      .filter((definition) => definition.name !== 'run_code')
+      .sort((left, right) => left.name < right.name ? -1 : left.name > right.name ? 1 : 0)
+      .map(sdkBlock)
+    const text = ['## Writing code for run_code', '', 'Program-only SDK bindings:', '', [SDK_PREAMBLE, ...blocks].join('\n\n')].join('\n')
+    return typeof sdkOverride === 'function' ? sdkOverride(agent, text) : text
+  }
+
+  /** Assemble the prompt (catalog section + tools:sdk) and run the waterfall. */
+  async function assemble(agent) {
+    const context = { scope: agent, session: agent.session }
+    const ordered = [...sections].sort((left, right) => (left.order - right.order) || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+    const assembledSections = []
+    for (const definition of ordered) {
+      const value = typeof definition.text === 'function' ? definition.text(context) : definition.text
+      const text = typeof value === 'string' ? value : ''
+      if (text.length === 0) continue
+      assembledSections.push({ name: definition.name, order: definition.order, text, ...(definition.interpolate === false ? { interpolate: false } : {}) })
+    }
+    const sdk = rawSdkText(agent)
+    if (sdk !== undefined) assembledSections.push({ name: 'tools:sdk', order: 5000, text: sdk, interpolate: false })
+    assembledSections.sort((left, right) => (left.order - right.order) || (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+    const base = { sections: assembledSections, contexts: [], variables: {} }
+    const handlers = [...(listeners.get('system-prompt/assemble') ?? [])]
+    let index = 0
+    const run = async () => {
+      if (index >= handlers.length) return base
+      const handler = handlers[index++]
+      return handler(base, context, run)
+    }
+    return run()
   }
 
   const allRegisteredFor = (presetId) => {
@@ -236,6 +291,12 @@ export function createPtcHost(options = {}) {
       visible: (scope) => toolsService.visible(scope ?? agent),
       getRegistration: (name, scope) => toolsService.getRegistration(name, scope ?? agent),
       names: (scope) => toolsService.names(scope ?? agent),
+      ownLayer() {
+        return {
+          names: () => info.own.map((definition) => definition.name),
+          candidates: () => new Map(info.own.map((definition) => [definition.name, definition])),
+        }
+      },
     }
     agent.ctx.tools = scopedTools
     agent.ctx.inject = (_names, callback) => {
@@ -373,6 +434,9 @@ export function createPtcHost(options = {}) {
     leases,
     setRootCalls,
     restrictCalls,
+    assemble,
+    rawSdkText,
+    setSdkOverride(fn) { sdkOverride = fn },
     addAgent,
     addPresetTool,
     setAgentTools,

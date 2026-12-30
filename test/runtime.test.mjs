@@ -146,9 +146,9 @@ test('installs a scoped stow restriction and hides matched tools', () => {
   assert.equal(h.restrictionCount(agent), 1); assert.deepEqual(h.visible(agent), ['read_file']); assert.equal(h.warnings.length, 0)
 })
 
-test('detects PTC roots and turns probe/restrict failures into warnings only', () => {
+test('detects PTC roots without installing a stow restriction, and turns native probe/restrict failures into warnings only', () => {
   const h = makeHarness({ rules: [{ match: 'docker_*' }] }, { tools: DOCKER }); const ptc = h.makeAgent('ptc', { presentation: 'ptc' }); const ptcRecord = h.runtime.installAgent(ptc)
-  assert.ok(ptcRecord); assert.equal(ptcRecord.kind, 'ptc'); assert.deepEqual(h.visible(ptc), ['run_code']); assert.equal(h.restrictionCount(ptc), 1); assert.equal(h.warnings.length, 0)
+  assert.ok(ptcRecord); assert.equal(ptcRecord.kind, 'ptc'); assert.deepEqual(h.visible(ptc), ['run_code']); assert.equal(h.restrictionCount(ptc), 0); assert.ok(h.programTools(ptc).includes('docker_ps')); assert.equal(h.warnings.length, 0)
   assert.equal(h.store.get(ptc), ptcRecord); assert.equal(h.runtime.installAgent(null), undefined); assert.equal(h.runtime.installAgent({ id: 'no-ctx' }), undefined); assert.equal(h.warnings.length, 0)
   const h2 = makeHarness({ rules: [{ match: 'docker_*' }] }, { tools: DOCKER }); const probe = h2.makeAgent('probe')
   h2.runtime.ctx.tools.getAll = () => { throw new Error('no root installed') }
@@ -467,10 +467,10 @@ test('control tools follow the root presentation and are released/re-registered 
   // PTC 根：只注册 toolbox_open，不替换根
   const ptc = h.makeAgent('ptc', { presentation: 'ptc' }); const ptcRecord = h.runtime.installAgent(ptc); assert.ok(ptcRecord)
   assert.deepEqual(h.layer(ptc), ['toolbox_open']); assert.deepEqual(h.visible(ptc), ['run_code'])
-  assert.ok(h.programTools(ptc).includes('toolbox_open')); assert.ok(!h.programTools(ptc).includes('toolbox_call')); assert.ok(h.programTools(ptc).includes('read_file')); assert.ok(!h.programTools(ptc).includes('docker_ps'))
+  assert.ok(h.programTools(ptc).includes('toolbox_open')); assert.ok(!h.programTools(ptc).includes('toolbox_call')); assert.ok(h.programTools(ptc).includes('read_file')); assert.ok(h.programTools(ptc).includes('docker_ps')); assert.equal(h.restrictionCount(ptc), 0)
   // 同一会话根切换：原生 -> PTC -> 原生
   h.setPresentation(a, 'ptc'); h.runtime.refreshAll()
-  assert.equal(record.kind, 'ptc'); assert.deepEqual(h.layer(a), ['toolbox_open']); assert.deepEqual(h.visible(a), ['run_code']); assert.ok(h.programTools(a).includes('toolbox_open')); assert.ok(!h.programTools(a).includes('docker_ps'))
+  assert.equal(record.kind, 'ptc'); assert.deepEqual(h.layer(a), ['toolbox_open']); assert.deepEqual(h.visible(a), ['run_code']); assert.ok(h.programTools(a).includes('toolbox_open')); assert.ok(h.programTools(a).includes('docker_ps')); assert.equal(h.restrictionCount(a), 0)
   h.setPresentation(a, 'native'); h.runtime.refreshAll()
   assert.equal(record.kind, undefined); assert.deepEqual(h.layer(a).sort(), ['toolbox_call', 'toolbox_open']); assert.ok(!h.visible(a).includes('docker_ps')); assert.ok(h.visible(a).includes('read_file'))
   // 卸载：释放控制工具并撤销限制；store 保留 record
@@ -619,4 +619,24 @@ test('a pending temporary lift from a retired runtime does not corrupt the new r
   await p2
   assert.equal(record.stow.transient.get('docker_ps') ?? 0, 0)
   assert.ok(h.denied(a).includes('docker_ps'))
+})
+
+test('PTC stow keeps lazily opened native tools active across a root switch', async () => {
+  const h = makeHarness({ mode: 'lazy', rules: [{ match: 'docker_*' }] }, { tools: DOCKER })
+  const a = h.makeAgent('a')
+  const record = h.runtime.installAgent(a)
+  await h.runtime.open(a, 'docker_ps')
+  assert.equal(record.active.has('docker_ps'), true)
+  h.setPresentation(a, 'ptc')
+  h.runtime.refreshAll()
+  assert.equal(record.kind, 'ptc')
+  assert.equal(record.active.has('docker_ps'), true)
+  assert.equal(h.restrictionCount(a), 0)
+  assert.ok(h.programTools(a).includes('docker_ps'))
+  assert.ok(h.programTools(a).includes('docker_run'))
+  h.setPresentation(a, 'native')
+  h.runtime.refreshAll()
+  assert.equal(record.kind, undefined)
+  assert.ok(h.visible(a).includes('docker_ps'))
+  assert.ok(!h.visible(a).includes('docker_run'))
 })

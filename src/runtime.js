@@ -8,6 +8,7 @@
  */
 import { attachControls, describe, disposeAll as releaseRuntime, forgetAgent as forgetRuntime, installAgent as installRuntime, refreshRecord, restoreActive as restoreRuntimeActive } from './bind.js'
 import { buildCatalogText } from './catalog.js'
+import { filterPtcAssembly } from './sdk-filter.js'
 import { isPtcRecord, stowHiddenDefinitions } from './stow.js'
 import { callProxied, modeFor, openStowed, routeOf, supportsToolUpdate } from './proxy.js'
 import { isReservedName, matchesPattern, resolveRule, summaryFor } from './rules.js'
@@ -253,6 +254,11 @@ export class ToolboxRuntime {
       this.report(`cannot build the stowed tools catalog (${describe(error)})`)
       return ''
     }
+  }
+
+  /** PTC 提示词装配：从 tools:sdk 里剔除收起工具的声明（不改绑定、不改系统提示词语义）。 */
+  filterAssembly(assembly, context) {
+    return filterPtcAssembly(this, assembly, context)
   }
 }
 

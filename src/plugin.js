@@ -160,6 +160,19 @@ export function apply(ctx, config = {}) {
     text: (context) => runtime.catalogFor(context),
   }), 'toolbox: stowed tools catalog')
 
+  // PTC 收起：SDK 声明段照常由核心生成，这里只按规则剔除收起工具的声明；
+  // 工具注册和程序绑定保持不变，toolbox_open 只把完整用法作为工具结果注入，
+  // 因此打开工具不会再改动系统提示词（也不会触发整段 SDK 重发）。
+  ctx.effect(() => ctx.on('system-prompt/assemble', async (assembly, context, next) => {
+    const result = typeof next === 'function' ? await next() : assembly
+    try {
+      return runtime.filterAssembly(result, context)
+    } catch (error) {
+      warn(`system-prompt/assemble could not filter the PTC SDK (${describe(error)})`)
+      return result
+    }
+  }), 'toolbox: filter stowed declarations from the PTC SDK')
+
   ctx.effect(() => ctx.on('agent/created', (payload) => {
     try {
       runtime.installAgent(payload?.agent)
@@ -178,7 +191,7 @@ export function apply(ctx, config = {}) {
   // tools/change 带着 restriction 的增删回显；runtime.refreshAll 自己防重入。
   // 根切换（原生 <-> PTC）也会触发它，刷新时重新识别根类型并重注册控制工具。
   // 按 Agent 动态增减的工具（AgentToolRegistry.set）不触发该事件，目录在
-  // catalogFor 渲染时还会再刷新一次，赶在 PTC 的 tools:sdk 之前。
+  // catalogFor 渲染时还会再刷新一次，赶在 PTC 的 tools:sdk 与 SDK 过滤之前。
   ctx.effect(() => ctx.on('tools/change', () => {
     try {
       runtime.refreshAll()

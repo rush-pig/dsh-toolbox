@@ -5,8 +5,10 @@
  * tools through a scoped `tools.restrict({ deny })` owned by this plugin, so
  * switching presets (native <-> PTC) takes effect in the same session. The
  * current root presentation is re-detected on refresh: a PTC root gets only
- * `toolbox_open` in the Agent's own layer, a native root gets both control
- * tools. Records live in a global WeakMap shared across plugin reloads.
+ * `toolbox_open` in the Agent's own layer and stows by filtering declarations
+ * from the SDK prompt (see sdk-filter.js); a native root gets both control
+ * tools and stows through a scoped deny restriction. Records live in a global
+ * WeakMap shared across plugin reloads.
  */
 import { createStowState, forgetStowState, isPtcRecord, liftStowRestriction, stowAllDefinitions, PTC_KIND, refreshStow } from './stow.js'
 import { isPtcEntries, readList } from './tool-scope.js'
@@ -76,6 +78,10 @@ export function warnWhenNothingHidden(runtime, agent, record) {
     if (runtime.emptyWarned.has(agent)) return
     // Proactive denials may cover rule-matched names that are not visible yet.
     if ((record.stow?.denied?.size ?? 0) > 0) return
+    // PTC keeps registrations visible; a rule can match an inherited name that
+    // is currently hidden by another restriction (for example disabled).
+    const hideable = record.stow?.hideable
+    if (hideable instanceof Set && [...hideable].some((name) => runtime.isHidden(name))) return
     const all = stowAllDefinitions(record)
     const list = Array.isArray(all) ? all : []
     if (list.some((definition) => runtime.isHidden(definition?.name))) return

@@ -51,8 +51,8 @@ test('stow + disable coexist in one apply: the restricted tool is hidden from th
   // One prefix route, both subsystems wired.
   assert.equal(h.routes.length, 1)
   assert.equal(h.routes[0].path, '/toolbox-api')
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change'])
-  assert.equal(h.effects.length, 11) // route + 4 disable effects + section + 4 stow listeners + stow release
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'system-prompt/assemble', 'tools/change'])
+  assert.equal(h.effects.length, 12) // route + 4 disable effects + section + SDK filter + 4 stow listeners + stow release
   assert.equal(h.restrictionCount(a), 2, 'stow and disable must both install a scoped restriction')
   assert.ok(h.sections.some((section) => section.name === 'toolbox:catalog'))
 
@@ -156,7 +156,7 @@ test('when disableEnabled is false the stow half alone controls visibility in th
 
   assert.equal(h.restrictCalls.length, 0)
   assert.deepEqual(h.allDenied(a), ['docker_info', 'docker_ps'])
-  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change']) // stow only
+  assert.deepEqual([...h.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'system-prompt/assemble', 'tools/change']) // stow only
   const visible = h.visible(a).sort()
   assert.deepEqual(visible, ['docker_run', 'read_file', 'toolbox_call', 'toolbox_open'])
   // docker_ps is stowed by the rule now (not restricted): catalogued and openable.

@@ -92,3 +92,31 @@ export function scopeVisibleDefinitions(tools, scope) {
   }
   return definitions
 }
+
+/**
+ * Names the Agent's own tools layer registers (or includes), feature-detected
+ * from the scoped tools service. DSH's scoped `agent.ctx.tools` exposes the
+ * layer as `ownLayer()`; an unscoped service would return the global layer,
+ * so this must only be called with the Agent's scoped service (via
+ * `agent.ctx.tools`). Hosts without that method return undefined and callers
+ * fall back to the restrictable-names heuristic.
+ */
+export function ownToolNamesOf(agent) {
+  try {
+    const tools = agent?.ctx?.tools
+    if (tools === null || tools === undefined || typeof tools.ownLayer !== 'function') return undefined
+    const layer = tools.ownLayer()
+    if (layer === null || layer === undefined) return new Set()
+    if (typeof layer.candidates === 'function') {
+      const candidates = layer.candidates(agent)
+      if (candidates !== null && typeof candidates === 'object' && typeof candidates.keys === 'function') return new Set(candidates.keys())
+    }
+    if (typeof layer.names === 'function') {
+      const names = layer.names()
+      if (names !== null && names !== undefined && typeof names[Symbol.iterator] === 'function') return new Set(names)
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}

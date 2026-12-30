@@ -45,9 +45,9 @@ export function buildCatalogText(entries, options = {}) {
     ? [
       '# Stowed tools',
       '',
-      'The tools below are stowed to save context. This catalog lists only their names and short summaries, not their full descriptions or parameter schemas.',
+      'The tools below are stowed to save context. This catalog lists only their names and short summaries, not their full descriptions or parameter schemas; their TypeScript declarations are omitted from the SDK as well.',
       '',
-      'Before first use, call `tools.toolbox_open({ name })` inside a `run_code` program to get the tool\'s full usage. On the next step, call the tool inside `run_code` as `await tools.<name>(...)`, following the instructions returned by `toolbox_open`.',
+      'Their program bindings remain available inside `run_code`. Before first use, call `inspect(await tools.toolbox_open({ name: "<tool>" }))` inside a `run_code` program to show the tool\'s full usage; then, in a later `run_code` step, call the tool as `inspect(await tools.<name>({...}))` with arguments matching the schema returned by `toolbox_open`. If the binding is missing or the tool changed, call `toolbox_open` again.',
     ]
     : [
       '# Stowed tools',
@@ -62,6 +62,7 @@ export function buildCatalogText(entries, options = {}) {
 
 /**
  * 渲染一个工具的完整用法文档（完整描述与参数 Schema 均不截断）。
+ * programmatic（PTC 收起）：声明已从 SDK 省略，按注入的说明在后续 run_code 步骤里调用。
  * lazy 且 active=false：明确要求下一步直接调用，不能与 toolbox_open 同批/同步调用。
  * lazy 且 active=true：直接调用。proxy：通过 toolbox_call 并给出示例。
  * 未知 mode 防御式按 proxy 处理，避免返回误导性的“直接调用”提示。
@@ -73,11 +74,9 @@ export function renderToolDocs({ name, summary, description, parameters, mode, a
   const schemaText = JSON.stringify(parameters ?? {}, null, 2) ?? '{}'
 
   let howToCall
-  if (programmatic === true && effectiveMode === 'lazy') {
+  if (programmatic === true) {
     const access = bindingAccessor(name)
-    howToCall = active === true
-      ? `This tool is already active. Call it inside a \`run_code\` program as \`await ${access}({...})\` with arguments matching the schema above.`
-      : `This tool has been activated for lazy use. On the next step, call it inside a \`run_code\` program as \`await ${access}({...})\` with arguments matching the schema above. Do not call it in the same \`run_code\` program as \`toolbox_open\`; it becomes available only on the next step.`
+    howToCall = `This tool's TypeScript declaration is omitted from the SDK to save context, but its binding is available inside \`run_code\`. In a later \`run_code\` step, call it as \`inspect(await ${access}({...}))\` with arguments matching the schema above. If the binding is missing or the tool changed, call \`inspect(await tools.toolbox_open({ name: ${JSON.stringify(name)} }))\` again for the current schema.`
   } else if (effectiveMode === 'lazy') {
     if (active === true) {
       howToCall = `This tool is already active. Call \`${name}\` directly with arguments matching the schema above.`
@@ -102,7 +101,7 @@ export function renderToolDocs({ name, summary, description, parameters, mode, a
     'Parameters (JSON Schema):',
     schemaText,
     ...(programmatic === true
-      ? ['', 'Note: in PTC mode the generated TypeScript SDK declaration is authoritative for the binding signature; parameters it omits (for example confinement controls) are not accepted through this binding.']
+      ? ['', 'Note: in PTC mode the program binding validates this projected schema; parameters it omits (for example canonical confinement controls) are not accepted through this binding.']
       : []),
     '',
     'How to call:',

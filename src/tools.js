@@ -17,10 +17,11 @@ export function createToolboxTools(runtime) {
     name: OPEN_TOOL_NAME,
     description:
       'Open a stowed tool to get its full usage: the complete description and the JSON Schema of its parameters. ' +
-      'Stowed tools are not directly available until opened; the "Stowed tools" catalog in the system prompt lists only their names and short summaries. ' +
+      'Stowed tools are omitted from full declarations; the "Stowed tools" catalog in the system prompt lists only their names and short summaries. ' +
       'Call toolbox_open with the exact tool name, then follow the "How to call" instructions it returns. ' +
-      'In lazy mode the tool becomes available on the next step: call it directly then, never in the same step or batch as toolbox_open. ' +
-      'In proxy mode the tool stays unavailable directly: call it through toolbox_call with its name and arguments. ' +
+      'In PTC mode the tool\'s binding stays callable inside `run_code`: call `inspect(await tools.toolbox_open({ name: "..." }))` to show the usage, then in a later `run_code` step call the tool as `inspect(await tools.<name>({...}))` with arguments matching the returned schema, even though its TypeScript declaration is omitted to save context; if the binding is missing or the tool changed, call toolbox_open again. ' +
+      'In native lazy mode the tool becomes available on the next step: call it directly then, never in the same step or batch as toolbox_open. ' +
+      'In native proxy mode the tool stays unavailable directly: call it through toolbox_call with its name and arguments. ' +
       'toolbox_open itself is always directly available and does not need to be opened.',
     parameters: {
       type: 'object',

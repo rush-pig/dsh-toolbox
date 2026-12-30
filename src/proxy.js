@@ -33,6 +33,92 @@ function describe(error) {
   try { return String(error) } catch { return 'unknown error' }
 }
 
+/** Whether the current PTC runtime supports sandbox confinement. */
+function ptcConfines(runtime) {
+  try {
+    const ptcRuntime = typeof runtime.ctx?.get === 'function' ? runtime.ctx.get('ptcRuntime') : runtime.ctx?.ptcRuntime
+    return ptcRuntime !== null && ptcRuntime !== undefined && ptcRuntime.sandboxMode !== undefined
+  } catch {
+    return false
+  }
+}
+
+const ESCALATION_TARGETS = ['workspace-write', 'danger-full-access']
+const ESCALATION_PAIRS = [
+  {
+    sandbox_permissions: {
+      type: 'string',
+      enum: ESCALATION_TARGETS,
+      description: 'The narrowest wider sandbox mode for a one-shot retry of the exact command the sandbox just denied; the retry asks the user for approval.',
+    },
+    justification: {
+      type: 'string',
+      description: 'Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request.',
+    },
+  },
+  {
+    sandbox_permissions: {
+      type: 'string',
+      enum: ESCALATION_TARGETS,
+      description: 'The narrowest wider sandbox mode for a one-shot retry of the exact operation the sandbox just denied; the retry asks the user for approval.',
+    },
+    justification: {
+      type: 'string',
+      description: 'Required with sandbox_permissions: one sentence for the user explaining why this exact file operation needs the wider access. Use the language of the user’s current request.',
+    },
+  },
+  {
+    sandbox_permissions: {
+      type: 'string',
+      enum: ESCALATION_TARGETS,
+      description: 'Wider sandbox mode for this complete program execution; requires justification and approval.',
+    },
+    justification: {
+      type: 'string',
+      description: 'Reason this complete program needs wider access, shown to the user for approval. Use the language of the user’s current request.',
+    },
+  },
+]
+
+/** Structural equality of JSON-like values (object key order irrelevant). */
+function sameJson(left, right) {
+  if (left === right) return true
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    return left.every((item, index) => sameJson(item, right[index]))
+  }
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false
+  const leftKeys = Object.keys(left)
+  const rightKeys = Object.keys(right)
+  if (leftKeys.length !== rightKeys.length) return false
+  return leftKeys.every((key) => Object.hasOwn(right, key) && sameJson(left[key], right[key]))
+}
+
+/**
+ * Mirror DSH's PTC binding projection: when the runtime confines execution,
+ * canonical per-call escalation fields are omitted from inner bindings so
+ * escalation happens once on the outer run_code call. Only fields shaped like
+ * the canonical pair are removed.
+ */
+function omitEscalationParameters(parameters) {
+  if (parameters === null || typeof parameters !== 'object' || Array.isArray(parameters)) return parameters
+  const properties = parameters.properties
+  if (properties === null || typeof properties !== 'object' || Array.isArray(properties)) return parameters
+  const permissions = properties.sandbox_permissions
+  const justification = properties.justification
+  if (!ESCALATION_PAIRS.some((pair) => sameJson(permissions, pair.sandbox_permissions) && sameJson(justification, pair.justification))) return parameters
+  const nextProperties = { ...properties }
+  delete nextProperties.sandbox_permissions
+  delete nextProperties.justification
+  const next = { ...parameters, properties: nextProperties }
+  if (Array.isArray(parameters.required)) {
+    const required = parameters.required.filter((name) => name !== 'sandbox_permissions' && name !== 'justification')
+    if (required.length > 0) next.required = required
+    else delete next.required
+  }
+  return next
+}
+
 /** Agent 的可读标签，仅用于错误与警告。 */
 function labelOf(agent) {
   try {
@@ -101,10 +187,10 @@ export async function supportsToolUpdate(runtime, agent) {
   }
 }
 
-/** 最终生效的模式：rule.mode ?? config.mode；auto 按路由能力选 lazy，否则 proxy。 */
+/** 最终生效的模式：PTC 统一走文档注入（不再激活）；其余 rule.mode ?? config.mode；auto 按路由能力选 lazy，否则 proxy。 */
 export async function modeFor(runtime, agent, rule) {
-  // PTC programs only receive the bindings declared for their step: opening a
-  // tool lifts its stow restriction so the next step's SDK includes it.
+  // PTC stow keeps every binding callable and only omits declarations from
+  // the SDK prompt, so there is no activation step to model here.
   if (isPtcRecord(runtime.controllerFor(agent))) return 'lazy'
   const configured = rule?.mode ?? runtime.config?.mode ?? 'auto'
   if (configured === 'lazy' || configured === 'proxy') return configured
@@ -131,7 +217,7 @@ export function failureMessage(result) {
   return message
 }
 
-/** toolbox_open：返回完整用法文档；lazy 新激活会加入 active，proxy 不改变 active。 */
+/** toolbox_open：返回完整用法文档；PTC 只注入说明，原生 lazy 会激活，proxy 不改变 active。 */
 export async function openStowed(runtime, agent, name) {
   const record = runtime.controllerFor(agent)
   if (record === undefined) {
@@ -178,6 +264,24 @@ export async function openStowed(runtime, agent, name) {
   const mode = ptc ? 'lazy' : await modeFor(runtime, agent, rule)
   if (runtime.controllerFor(agent) !== record) {
     throw new Error('toolbox_open is unavailable: the toolbox was deactivated for this agent while opening the tool.')
+  }
+  if (ptc) {
+    // PTC keeps the registration callable; confirm it is still live so a
+    // removed/replaced or otherwise blocked tool is not documented as usable,
+    // and use the current definition for the injected usage text.
+    const fresh = liveToolDefinition(runtime, record, name, agent)
+    if (fresh === null || fresh === undefined || typeof fresh !== 'object') {
+      throw new Error(`"${name}" is not available for this agent right now (it may be disabled, removed, or replaced); the tool was not opened.`)
+    }
+    return renderToolDocs({
+      name,
+      summary: summaryFor(fresh, rule),
+      description: fresh.description,
+      parameters: ptcConfines(runtime) ? omitEscalationParameters(fresh.parameters) : fresh.parameters,
+      mode: 'lazy',
+      active: true,
+      programmatic: true,
+    })
   }
   const wasActive = record.active.has(name)
   if (mode === 'lazy' && !wasActive) {
@@ -242,7 +346,7 @@ export async function callProxied(runtime, agent, name, args, exec) {
     if (typeof record.stow.refresh === 'function') record.stow.refresh()
   }
   if (isPtcRecord(record)) {
-    throw new Error(`"${name}" cannot be called through toolbox_call in PTC mode: PTC programs only see the tools declared for their step. Call toolbox_open first, then call the tool inside run_code on the next step.`)
+    throw new Error(`"${name}" cannot be called through toolbox_call in PTC mode: PTC programs call registered tools directly. Call toolbox_open to read the usage, then call the tool inside run_code as await tools.${name}(...).`)
   }
   if (runtime.isExternallyHidden(agent, name)) {
     throw new Error(`"${name}" is disabled for this agent and cannot be called through toolbox_call.`)

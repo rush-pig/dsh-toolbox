@@ -1037,8 +1037,8 @@ test('enabled config with rules keeps existing behavior; unload removes route, s
   assert.equal(host.sections[0].order, 3100)
   assert.equal(host.sections[0].interpolate, false)
   // 2 stow listeners + 3 from the disable-by-preset half (agent/created, agent/disposed, tools/change)
-  assert.deepEqual([...host.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'tools/change'])
-  assert.equal(host.effects.length, 11) // route + 4 disable effects + section + 4 stow listeners + release
+  assert.deepEqual([...host.listeners.keys()].sort(), ['agent/created', 'agent/disposed', 'session/event', 'system-prompt/assemble', 'tools/change'])
+  assert.equal(host.effects.length, 12) // route + 4 disable effects + section + SDK filter + 4 stow listeners + release
   assert.equal(host.restrictionCount(agent), 1)
   assert.deepEqual(host.denied(agent), ['docker_ps'])
   assert.deepEqual(agent.registeredToolDefs.map((definition) => definition.name).sort(), ['toolbox_call', 'toolbox_open'])
@@ -1065,8 +1065,8 @@ test('a throwing webServer.register only warns; mount and the toolbox still work
   assert.equal(host.routes.length, 0)
   assert.ok(host.warnings.some((line) => /^toolbox: registering \/toolbox-api failed \(duplicate prefix\)/.test(line)))
   assert.equal(host.sections.length, 1)
-  assert.equal(host.listeners.size, 4) // stow (created/disposed/tools+session) + disable half
-  assert.equal(host.effects.length, 11)
+  assert.equal(host.listeners.size, 5) // stow (created/disposed/tools+session+assemble) + disable half
+  assert.equal(host.effects.length, 12)
   assert.doesNotThrow(() => host.unload())
 })
 

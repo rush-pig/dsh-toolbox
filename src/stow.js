@@ -2,20 +2,22 @@
  * Tool stow support shared by native and PTC roots (internal module used by
  * bind.js / proxy.js / catalog).
  *
- * The toolbox never replaces an Agent's root registry. Stowed tools are hidden
- * with a scoped `tools.restrict({ deny })` owned by this plugin: the native
- * root drops them from the model's tool list, and the PTC root drops them from
- * the generated SDK and program bindings. Opening a lazy tool lifts its name
- * from this mask so the next step declares it again. Because no root is
- * installed by the toolbox, a preset switch (native <-> PTC) takes effect in
- * the same session; bind.js re-detects the current presentation on refresh.
+ * The toolbox never replaces an Agent's root registry. Native roots hide
+ * stowed tools with a scoped `tools.restrict({ deny })` owned by this plugin;
+ * opening a lazy tool lifts its name from that mask so the next step declares
+ * it again. PTC roots keep every registration (and its program binding) and
+ * hide stowed tools only from the generated SDK prompt section (see
+ * sdk-filter.js); opening a tool never changes the prompt there. Because no
+ * root is installed by the toolbox, a preset switch (native <-> PTC) takes
+ * effect in the same session; bind.js re-detects the current presentation on
+ * refresh.
  *
  * DSH's `getRegistration` honors restrictions, so definitions hidden only by
  * this plugin are kept in a snapshot cache; an unknown hidden name is briefly
  * released and re-covered inside the same synchronous refresh.
  */
 import { isReservedName } from './rules.js'
-import { restrictableNamesOf, scopeVisibleDefinitions } from './tool-scope.js'
+import { ownToolNamesOf, restrictableNamesOf, scopeVisibleDefinitions } from './tool-scope.js'
 
 /**
  * How often a name that is denied but has no readable definition is probed
@@ -130,6 +132,10 @@ export function refreshStow(runtime, record) {
   if (stow === undefined || stow === null) return
   if (record.owner === null || record.owner !== runtime || record.bypass === true) return
   if (stow.applying === true) return
+  if (isPtcRecord(record)) {
+    refreshPtcStow(runtime, record)
+    return
+  }
   stow.applying = true
   runtime.refreshing = (runtime.refreshing ?? 0) + 1
   try {
@@ -251,6 +257,59 @@ export function refreshStow(runtime, record) {
     }
   } catch (error) {
     runtime.report(`cannot refresh the stow restriction for agent ${labelOf(record?.agent)} (${describe(error)})`)
+  } finally {
+    stow.applying = false
+    runtime.refreshing = Math.max(0, (runtime.refreshing ?? 1) - 1)
+  }
+}
+
+/**
+ * PTC stow state: no restriction is installed. Every registration stays
+ * visible (and callable as a program binding); only the prompt filter in
+ * sdk-filter.js removes stowed declarations from `tools:sdk`. The snapshot
+ * feeds the catalog and toolbox_open, `shadowed` marks rule-matched tools the
+ * plugin cannot hide (Agent-own registrations) so they remain declared, and
+ * any restriction left over from an earlier native presentation is lifted.
+ */
+function refreshPtcStow(runtime, record) {
+  const stow = record.stow
+  if (stow === undefined || stow === null) return
+  if (stow.applying === true) return
+  stow.applying = true
+  runtime.refreshing = (runtime.refreshing ?? 0) + 1
+  try {
+    const agent = record.agent
+    const tools = runtime.readTools()
+    const definitions = new Map()
+    for (const definition of scopeVisibleDefinitions(tools, agent)) {
+      const name = definition?.name
+      if (typeof name !== 'string' || name.length === 0 || name === 'run_code' || definitions.has(name)) continue
+      definitions.set(name, definition)
+    }
+    const hideable = new Set()
+    for (const name of restrictableNamesOf(tools, agent)) {
+      if (typeof name === 'string' && name.length > 0) hideable.add(name)
+    }
+    const ownNames = ownToolNamesOf(agent)
+    const shadowed = new Set()
+    for (const name of definitions.keys()) {
+      if (!runtime.isHidden(name)) continue
+      // The Agent's own layer is exempt from restrictions; a same-name own
+      // tool shadows an inherited stowed tool and must stay declared.
+      const own = ownNames !== undefined ? ownNames.has(name) : !hideable.has(name)
+      if (own) shadowed.add(name)
+    }
+    const oldDisposer = stow.disposer
+    stow.disposer = undefined
+    if (typeof oldDisposer === 'function') disposeStowRestriction(runtime, record, oldDisposer, 'lift the previous stow restriction')
+    stow.definitions = definitions
+    stow.hideable = hideable
+    stow.shadowed = shadowed
+    stow.denied = new Set()
+    stow.unreadable = new Set()
+    stow.nextProbeAt = 0
+  } catch (error) {
+    runtime.report(`cannot refresh the PTC stow state for agent ${labelOf(record?.agent)} (${describe(error)})`)
   } finally {
     stow.applying = false
     runtime.refreshing = Math.max(0, (runtime.refreshing ?? 1) - 1)
